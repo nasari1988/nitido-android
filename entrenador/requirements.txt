@@ -1,5 +1,0 @@
-numpy>=1.26,<3
-pillow>=10.0
-mediapipe>=0.10.14
-onnx>=1.16
-onnxruntime>=1.18
