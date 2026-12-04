@@ -1,0 +1,496 @@
+"""La ventana principal: menús, barra lateral con los 5 pasos, el paso abierto y el monitor."""
+from PySide6.QtCore import QThread, QUrl, Signal
+from PySide6.QtGui import QAction, QDesktopServices, QGuiApplication, QKeySequence
+from PySide6.QtWidgets import (QApplication, QComboBox, QDialog, QDialogButtonBox, QFormLayout, QHBoxLayout,
+                               QInputDialog, QLabel, QMainWindow, QMessageBox, QPlainTextEdit, QPushButton, QSpinBox,
+                               QStackedWidget, QVBoxLayout, QWidget)
+
+from .. import VERSION, acceso, instalar, proyecto, rutas
+from ..registro import log
+from .comunes import transparente
+from .estilo import GRIS, NARANJA, ROJO, VERDE, con_clase, etiqueta
+from .estilo import pintar_fondo
+from .lateral import Lateral
+from .monitor import Monitor
+from .pasos.paso1 import Paso1
+from .pasos.paso2 import Paso2
+from .pasos.paso3 import Paso3
+from .pasos.paso4 import Paso4
+from .pasos.paso5 import Paso5
+
+AYUDA_NVIDIA = (
+    "<p><b>Para que PyTorch use la GTX 1650 en Pop!_OS:</b></p>"
+    "<ol><li>En el menú del sistema (arriba a la derecha) elige el modo de gráficos <b>«Híbrido»</b> o "
+    "<b>«NVIDIA»</b>. En «Integrado» la tarjeta queda apagada.</li>"
+    "<li>Reinicia la laptop.</li>"
+    "<li>Si falta el driver: <code>sudo apt install system76-driver-nvidia</code> y reinicia.</li>"
+    "<li>Vuelve a correr <code>bash instalar.sh</code> para que revise la tarjeta.</li></ol>"
+    "<p>Con el modo «Híbrido» basta: el entrenamiento usa la NVIDIA aunque la pantalla use la Intel.</p>")
+AYUDA_SDK = ("<p>No hace falta que lo consigas tú: en la Fase 4 el Entrenador descargará solo el SDK de Qualcomm "
+             "<b>QAIRT 2.42.0.251225</b> (la misma versión que usa Nítido), lo verificará y le preparará su "
+             "Python 3.10 aparte.</p>")
+
+
+class Ventana(QMainWindow):
+    def __init__(self):
+        super().__init__()
+        self.setWindowTitle("Nítido Entrenador")
+        self.setMinimumSize(1280, 720)
+        self.p = None
+
+        central = transparente(QWidget())
+        fila = QHBoxLayout(central)
+        fila.setContentsMargins(0, 0, 0, 0)
+        fila.setSpacing(0)
+        self.lateral = Lateral()
+        fila.addWidget(self.lateral)
+        self.pila = QStackedWidget()
+        self.pila.setObjectName("transparente")
+        self.pasos = [Paso1(), Paso2(), Paso3(), Paso4(), Paso5()]
+        for p in self.pasos:
+            self.pila.addWidget(p)
+            p.cambio.connect(self._guardar)
+        for i, p in enumerate(self.pasos[:-1], start=2):
+            p.siguiente.connect(lambda n=i: self.ir_a(n))
+        cont = transparente(QWidget())
+        cv = QVBoxLayout(cont)
+        cv.setContentsMargins(32, 26, 32, 22)
+        cv.addWidget(self.pila)
+        fila.addWidget(cont, 1)
+        self.monitor = Monitor()
+        fila.addWidget(self.monitor)
+        self.setCentralWidget(central)
+
+        p1, p2, p3, p4, p5 = self.pasos
+        p1.preparados.connect(lambda idx: (p3.poner_indice(idx), self.ir_a(self.pila.currentIndex() + 1, guardar=False)))
+        p3.estado_cambio.connect(self._estado_entreno)
+        p3.modelo_nuevo.connect(lambda: (p4.modelo_cambio(), p5.actualizar(), self.ir_a(self.pila.currentIndex() + 1, guardar=False)))
+        self.monitor.pausar.connect(p3.pausar)
+        self.lateral.elegir_paso.connect(self.ir_a)
+        self.lateral.cambiar_proyecto.connect(self._menu_cambiar)
+        self.lateral.abrir_ajustes.connect(self._limites)
+        self.lateral.abrir_registro.connect(self._ver_registro)
+
+        marca = instalar.leer_marca() or {}
+        self.estado_izq = QLabel(f"venv activo · Python {marca.get('python', '?')} · PyTorch {marca.get('torch', '?')}"
+                                 f" ({marca.get('indice', '?')})")
+        self.estado_der = QLabel("")
+        self.statusBar().addWidget(self.estado_izq, 1)
+        self.statusBar().addPermanentWidget(self.estado_der)
+        self.statusBar().setSizeGripEnabled(False)
+
+        self._menus()
+        p = proyecto.ultimo()
+        if p is None:
+            p = proyecto.crear("Mi edición")
+            log(f"proyecto nuevo: {p.ruta}")
+        self.abrir_proyecto(p)
+
+    def paintEvent(self, _):
+        pintar_fondo(self)
+
+    # ---------- menús ----------
+    def _accion(self, menu, texto, func=None, atajo=None, activa=True, aviso=None, marcable=None):
+        a = QAction(texto, self)
+        if atajo:
+            a.setShortcut(QKeySequence(atajo))
+        if marcable is not None:
+            a.setCheckable(True)
+            a.setChecked(marcable)
+        if func:
+            a.triggered.connect(func)
+        a.setEnabled(activa)
+        if aviso:
+            a.setToolTip(aviso)
+            a.setStatusTip(aviso)
+        menu.addAction(a)
+        return a
+
+    def _menus(self):
+        mb = self.menuBar()
+        m = mb.addMenu("&Archivo")
+        self._accion(m, "Nuevo proyecto…", self._nuevo, "Ctrl+N")
+        self._accion(m, "Abrir proyecto…", self._menu_cambiar, "Ctrl+O")
+        self.recientes = m.addMenu("Proyectos recientes")
+        self.recientes.aboutToShow.connect(self._llenar_recientes)
+        m.addSeparator()
+        self._accion(m, "Abrir carpeta del proyecto",
+                     lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(str(self.p.ruta))))
+        m.addSeparator()
+        self._accion(m, "Salir", self.close, "Ctrl+Q")
+
+        m = mb.addMenu("&Proyecto")
+        self._accion(m, "Renombrar…", self._renombrar)
+        self._accion(m, "Duplicar", self._duplicar)
+        m.addSeparator()
+        self._accion(m, "Exportar copia del modelo (.pt)…", self._exportar_pt)
+        m.addSeparator()
+        self._accion(m, "Borrar proyecto…", self._borrar)
+
+        m = mb.addMenu("&Entrenamiento")
+        p3 = self.pasos[2]
+        self.a_iniciar = self._accion(m, "Iniciar", lambda: (self.ir_a(3), p3.iniciar(False)), "F5")
+        self.a_pausar = self._accion(m, "Pausar", p3.pausar, "F6")
+        self.a_reanudar = self._accion(m, "Reanudar desde la última vuelta", lambda: (self.ir_a(3), p3.reanudar()))
+        self.a_detener = self._accion(m, "Detener", p3.detener)
+        m.addSeparator()
+        self._accion(m, "Ajustes avanzados…", self._ajustes_avanzados)
+        self.a_cpu = self._accion(m, "Usar solo el procesador", self._usar_cpu,
+                                  marcable=bool(rutas.leer_config().get("usar_cpu")))
+
+        m = mb.addMenu("&Herramientas")
+        self._accion(m, "Revisar equipo", self._revisar_equipo)
+        self._accion(m, "Reinstalar dependencias", lambda: QMessageBox.information(
+            self, "Reinstalar dependencias", "Cierra el Entrenador y, en una terminal dentro de la carpeta "
+            f"<code>{rutas.RAIZ}</code>, corre:<br><br><code>bash instalar.sh</code>"))
+        m.addSeparator()
+        self._accion(m, "SDK de Qualcomm…", lambda: self.ir_a(5))
+        self._accion(m, "Autoprueba (revisar toda la app)…", self.autoprueba, "Ctrl+T")
+        m.addSeparator()
+        self._accion(m, "Crear acceso en el menú", self._crear_acceso)
+        self._accion(m, "Límites de temperatura…", self._limites)
+
+        m = mb.addMenu("&Ver")
+        self._accion(m, "Monitor siempre visible", self.monitor.setVisible, marcable=True)
+        self._accion(m, "Registro de la terminal", self._ver_registro, "Ctrl+L")
+        m.addSeparator()
+        self._accion(m, "Pantalla completa", self._pantalla_completa, "F11")
+
+        m = mb.addMenu("A&yuda")
+        self._accion(m, "Activar la NVIDIA en Pop!_OS", lambda: QMessageBox.information(self, "NVIDIA", AYUDA_NVIDIA))
+        self._accion(m, "Conseguir el SDK de Qualcomm", lambda: QMessageBox.information(self, "SDK", AYUDA_SDK))
+        m.addSeparator()
+        self._accion(m, "Acerca de Nítido Entrenador", lambda: QMessageBox.about(
+            self, "Acerca de", f"<b>Nítido Entrenador {VERSION}</b><br>Entrena tus modelos de foto en tu PC y los "
+            "manda a Nítido. Tus fotos nunca salen de tu computadora."))
+
+    # ---------- proyecto ----------
+    def abrir_proyecto(self, p):
+        if self.pasos[2].proc is not None:
+            QMessageBox.information(self, "Proyecto", "Detén el entrenamiento antes de cambiar de proyecto.")
+            return
+        self.p = p
+        self.pasos[2].poner_indice(None)
+        self.lateral.poner_proyecto(p)
+        self.estado_der.setText(f"Proyecto en {p.ruta}")
+        self.pasos[0].set_proyecto(p)
+        for paso in self.pasos[2:]:
+            paso.set_proyecto(p)
+        self.ir_a(p.paso or 1)
+        log(f"proyecto abierto: {p.nombre} ({p.ruta})")
+
+    def _guardar(self):
+        if self.p:
+            self.p.guardar()
+
+    def ir_a(self, n, guardar=True):
+        n = max(1, min(5, int(n)))
+        if n == 2:
+            p1 = self.pasos[0]
+            self.pasos[1].set_proyecto(self.p, p1.indice, p1.primera_foto())
+        self.pila.setCurrentIndex(n - 1)
+        if guardar and self.p.paso != n:
+            self.p.paso = n
+            self._guardar()
+        self.lateral.poner_paso(n, self._hechos())
+
+    def _hechos(self):
+        """Pasos terminados de verdad (no solo visitados)."""
+        h = set()
+        idx = self.pasos[0].indice
+        if idx and any(e["estado"] != "apartado" for e in idx["pares"]):
+            h |= {1, 2}
+        if (self.p.ruta / "modelo" / "mejor.pt").exists():
+            h |= {3, 4}
+        if (self.p.ruta / "npu" / "mi_edicion" / "mi_edicion.bin").exists():
+            h.add(5)
+        return h
+
+    def _nuevo(self):
+        nombre, ok = QInputDialog.getText(self, "Nuevo proyecto", "Nombre del proyecto:", text="Mi edición")
+        if ok and nombre.strip():
+                self.abrir_proyecto(proyecto.crear(nombre))
+
+    def _menu_cambiar(self):
+        todos = proyecto.listar()
+        nombres = [f"{p.nombre}   ({p.ruta.name})" for p in todos] + ["＋ Nuevo proyecto…"]
+        actual = next((i for i, p in enumerate(todos) if p.ruta == self.p.ruta), 0)
+        elegido, ok = QInputDialog.getItem(self, "Cambiar proyecto", "Proyecto:", nombres, actual, False)
+        if not ok:
+            return
+        i = nombres.index(elegido)
+        if i == len(todos):
+            self._nuevo()
+        elif todos[i].ruta != self.p.ruta:
+                self.abrir_proyecto(todos[i])
+
+    def _llenar_recientes(self):
+        self.recientes.clear()
+        for p in proyecto.listar()[:8]:
+            a = self.recientes.addAction(p.nombre)
+            a.triggered.connect(lambda _=False, q=p: self.abrir_proyecto(q))
+
+    def _renombrar(self):
+        nombre, ok = QInputDialog.getText(self, "Renombrar proyecto", "Nombre nuevo:", text=self.p.nombre)
+        if ok and nombre.strip():
+            proyecto.renombrar(self.p, nombre)
+            self.lateral.poner_proyecto(self.p)
+
+    def _duplicar(self):
+        self.abrir_proyecto(proyecto.duplicar(self.p))
+
+    def _borrar(self):
+        r = QMessageBox.question(self, "Borrar proyecto",
+                                 f"¿Borrar el proyecto «{self.p.nombre}»?<br><br>Se borra su carpeta "
+                                 f"<code>{self.p.ruta}</code> con lo que el Entrenador haya preparado y entrenado. "
+                                 "<b>Tus fotos originales no se tocan.</b>")
+        if r != QMessageBox.Yes:
+            return
+        proyecto.borrar(self.p)
+        log(f"proyecto borrado: {self.p.ruta}")
+        self.abrir_proyecto(proyecto.ultimo() or proyecto.crear("Mi edición"))
+
+    # ---------- entrenamiento ----------
+    def _estado_entreno(self, e):
+        self.monitor.entrenando = e == "entrenando"
+        self.a_iniciar.setEnabled(e == "parado")
+        self.a_pausar.setEnabled(e == "entrenando")
+        self.a_detener.setEnabled(e in ("entrenando", "pausado"))
+        self.estado_der.setText(f"Proyecto en {self.p.ruta}" + {"entrenando": " · entrenando", "pausado": " · pausado"}
+                                .get(e, ""))
+
+    def _ajustes_avanzados(self):
+        en = self.p.entreno
+        d = QDialog(self)
+        d.setWindowTitle("Ajustes avanzados del entrenamiento")
+        f = QFormLayout(d)
+        lado = QComboBox()
+        for x in (512, 768, 1024):
+            lado.addItem(f"{x}×{x}", x)
+        lado.setCurrentIndex(max(0, [512, 768, 1024].index(int(en.get("lado", 1024))) if int(en.get("lado", 1024))
+                                 in (512, 768, 1024) else 2))
+        vueltas, lote, base = QSpinBox(), QSpinBox(), QComboBox()
+        vueltas.setRange(5, 500)
+        vueltas.setValue(int(en.get("vueltas", 80)))
+        lote.setRange(1, 16)
+        lote.setValue(int(en.get("lote", 4)))
+        for t, v in (("Chico (más rápido)", 16), ("Normal", 24), ("Grande (más detalle, más lento)", 32)):
+            base.addItem(t, v)
+        base.setCurrentIndex({16: 0, 24: 1, 32: 2}.get(int(en.get("base", 24)), 1))
+        for w in (lado, vueltas, lote, base):
+            w.setMinimumHeight(36)
+        f.addRow("Tamaño de trabajo:", lado)
+        f.addRow("Vueltas:", vueltas)
+        f.addRow("Lote inicial (baja solo si se llena la memoria):", lote)
+        f.addRow("Tamaño del modelo:", base)
+        f.addRow(QLabel("Cambiar el tamaño de trabajo vuelve a preparar los pares y empieza de cero."))
+        bb = QDialogButtonBox(QDialogButtonBox.Save | QDialogButtonBox.Cancel)
+        bb.button(QDialogButtonBox.Save).setText("Guardar")
+        bb.button(QDialogButtonBox.Cancel).setText("Cancelar")
+        bb.accepted.connect(d.accept)
+        bb.rejected.connect(d.reject)
+        f.addRow(bb)
+        if d.exec() != QDialog.Accepted:
+            return
+        cambio_lado = lado.currentData() != int(en.get("lado", 1024))
+        self.p.entreno = {"lado": lado.currentData(), "vueltas": vueltas.value(), "lote": lote.value(),
+                          "base": base.currentData()}
+        self._guardar()
+        log(f"ajustes de entrenamiento: {self.p.entreno}")
+        if cambio_lado:
+            self.pasos[0].recargar()
+        self.pasos[2].set_proyecto(self.p)
+
+    def _exportar_pt(self):
+        from PySide6.QtWidgets import QFileDialog
+        import shutil
+        origen = self.p.ruta / "modelo" / "mejor.pt"
+        if not origen.exists():
+            QMessageBox.information(self, "Exportar", "Todavía no hay un modelo entrenado.")
+            return
+        destino, _ = QFileDialog.getSaveFileName(self, "Guardar copia del modelo", str(origen.name), "PyTorch (*.pt)")
+        if destino:
+            shutil.copy2(origen, destino)
+
+    # ---------- autoprueba ----------
+    def autoprueba(self, cerrar_al_terminar=False):
+        if self.pasos[2].proc is not None:
+            QMessageBox.information(self, "Autoprueba", "Detén el entrenamiento antes de correr la autoprueba.")
+            return
+        d = DialogoAutoprueba(self, cerrar_al_terminar)
+        d.show()
+        d.comenzar()
+
+    # ---------- herramientas ----------
+    def _usar_cpu(self, activo):
+        cfg = rutas.leer_config()
+        cfg["usar_cpu"] = bool(activo)
+        rutas.guardar_config(cfg)
+        log("entrenar solo con el procesador: " + ("sí" if activo else "no"))
+
+    def _revisar_equipo(self):
+        marca = instalar.leer_marca() or {}
+        gpu = marca.get("gpu") or {}
+        if gpu.get("disponible"):
+            txt = f"✓ PyTorch ve la tarjeta: <b>{gpu.get('nombre')}</b> · {gpu.get('capacidad')} · " \
+                  f"{gpu.get('vram_gb')} GB · CUDA {gpu.get('cuda')}"
+        else:
+            txt = "! PyTorch no ve la tarjeta: se entrena con el procesador. " + AYUDA_NVIDIA
+        QMessageBox.information(self, "Revisar equipo",
+                                f"{txt}<br><br>PyTorch {marca.get('torch')} ({marca.get('indice')}) · Python "
+                                f"{marca.get('python')} · {marca.get('sistema')}<br>Preparado el {marca.get('fecha')}"
+                                "<br><br>Para revisar de nuevo, corre <code>bash instalar.sh</code>.")
+
+    def _crear_acceso(self):
+        try:
+            d = acceso.crear_acceso()
+            QMessageBox.information(self, "Acceso", f"Listo: búscalo como «Nítido Entrenador».<br><code>{d}</code>")
+        except OSError as e:
+            QMessageBox.warning(self, "Acceso", f"No se pudo crear: {e}")
+
+    def _limites(self):
+        cfg = rutas.leer_config()
+        d = QDialog(self)
+        d.setWindowTitle("Límites de temperatura")
+        f = QFormLayout(d)
+        f.addRow(QLabel("Si se pasan, el Entrenador te avisa y te ofrece pausar."))
+        gpu, cpu = QSpinBox(), QSpinBox()
+        for s, k in ((gpu, "limite_gpu_c"), (cpu, "limite_cpu_c")):
+            s.setRange(60, 100)
+            s.setSuffix(" °C")
+            s.setValue(int(cfg.get(k, 85)))
+            s.setMinimumHeight(36)
+        f.addRow("Tarjeta (GPU):", gpu)
+        f.addRow("Procesador (CPU):", cpu)
+        bb = QDialogButtonBox(QDialogButtonBox.Save | QDialogButtonBox.Cancel)
+        bb.button(QDialogButtonBox.Save).setText("Guardar")
+        bb.button(QDialogButtonBox.Cancel).setText("Cancelar")
+        bb.accepted.connect(d.accept)
+        bb.rejected.connect(d.reject)
+        f.addRow(bb)
+        if d.exec() == QDialog.Accepted:
+            cfg["limite_gpu_c"], cfg["limite_cpu_c"] = gpu.value(), cpu.value()
+            rutas.guardar_config(cfg)
+            log(f"límites de temperatura: GPU {gpu.value()} °C · CPU {cpu.value()} °C")
+
+    def _ver_registro(self):
+        d = QDialog(self)
+        d.setWindowTitle("Registro de la terminal")
+        d.resize(900, 520)
+        v = QVBoxLayout(d)
+        t = QPlainTextEdit("\n".join(log.lineas))
+        t.setReadOnly(True)
+        log.linea.connect(t.appendPlainText)
+        d.finished.connect(lambda _: log.linea.disconnect(t.appendPlainText))
+        v.addWidget(t)
+        v.addWidget(QLabel(f"También se guarda en {log.archivo or rutas.REGISTROS}"))
+        d.show()
+
+    def _pantalla_completa(self):
+        self.showNormal() if self.isFullScreen() else self.showFullScreen()
+
+    def closeEvent(self, e):
+        if self.pasos[2].proc is not None:
+            r = QMessageBox.question(self, "Salir", "Hay un entrenamiento en marcha. Se guardará la última vuelta "
+                                                    "y podrás reanudarlo después. ¿Salir?")
+            if r != QMessageBox.Yes:
+                e.ignore()
+                return
+            self.pasos[2].cerrar()
+        self.pasos[0].detener()
+        for p in self.pasos:
+            c = getattr(p, "cargador", None)
+            if c:
+                c.cancelar()
+        super().closeEvent(e)
+
+
+
+
+class _HiloAutoprueba(QThread):
+    evento = Signal(str, dict)
+
+    def run(self):
+        from .. import autoprueba
+        try:
+            autoprueba.correr(lambda tipo, datos: self.evento.emit(tipo, datos))
+        except Exception as e:  # noqa: BLE001
+            self.evento.emit("fin", {"texto": f"La autoprueba se cayó: {e}", "archivo": "", "resumen": {}})
+
+
+class DialogoAutoprueba(QDialog):
+    """Corre la autoprueba y muestra cada resultado; el reporte queda en registros/ para mandármelo."""
+    ICONOS = {"ok": ("✓", VERDE), "aviso": ("!", NARANJA), "falla": ("✕", ROJO), "omitido": ("–", GRIS)}
+
+    def __init__(self, padre, cerrar_al_terminar=False):
+        super().__init__(padre)
+        self.cerrar_al_terminar = cerrar_al_terminar
+        self.setWindowTitle("Autoprueba")
+        self.resize(980, 720)
+        v = QVBoxLayout(self)
+        v.addWidget(etiqueta("Autoprueba de toda la app", "h2"))
+        v.addWidget(etiqueta("Usa fotos inventadas (nunca las tuyas): prepara pares, entrena unas vueltas, aplica, "
+                             "convierte, prueba el envío por Wi-Fi y mide tu tarjeta. Tarda unos minutos.", "lbl",
+                             ajustar=True))
+        self.lista = QVBoxLayout()
+        v.addLayout(self.lista)
+        self.actual = etiqueta("", "lbl")
+        v.addWidget(self.actual)
+        self.reg = QPlainTextEdit()
+        self.reg.setReadOnly(True)
+        self.reg.setMaximumBlockCount(4000)
+        v.addWidget(self.reg, 1)
+        fila = QHBoxLayout()
+        self.t_fin = etiqueta("", None, ajustar=True)
+        fila.addWidget(self.t_fin, 1)
+        self.b_copiar = con_clase(QPushButton("Copiar resultado"), "pri")
+        self.b_copiar.setEnabled(False)
+        self.b_copiar.clicked.connect(lambda: QGuiApplication.clipboard().setText(self.texto))
+        self.b_carpeta = QPushButton("Abrir carpeta de registros")
+        self.b_carpeta.clicked.connect(lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(str(rutas.REGISTROS))))
+        b = QPushButton("Cerrar")
+        b.clicked.connect(self.close)
+        for w in (self.b_carpeta, self.b_copiar, b):
+            fila.addWidget(w)
+        v.addLayout(fila)
+        self.texto = ""
+
+    def comenzar(self):
+        self.hilo = _HiloAutoprueba()
+        self.hilo.evento.connect(self._evento)
+        self.hilo.start()
+        log("autoprueba iniciada")
+
+    def _evento(self, tipo, d):
+        if tipo == "inicio":
+            self.actual.setText("Probando: " + d["nombre"] + "…")
+            self.reg.appendPlainText("== " + d["nombre"])
+        elif tipo == "log":
+            self.reg.appendPlainText(d["texto"])
+        elif tipo == "resultado":
+            s, c = self.ICONOS[d["estado"]]
+            detalle = d["detalle"].split("\n")[0]
+            self.lista.addWidget(etiqueta(f'<span style="color:{c};font-weight:700">{s}</span>  <b>{d["nombre"]}</b> '
+                                          f'<span style="color:{GRIS}">({d["segundos"]} s) · {detalle}</span>', None,
+                                          ajustar=True))
+            self.reg.appendPlainText(f"{s} {d['nombre']}: {d['detalle']}")
+            log(f"autoprueba · {s} {d['nombre']}: {d['detalle']}")
+        elif tipo == "fin":
+            self.texto = d["texto"]
+            self.actual.setText("")
+            r = d.get("resumen") or {}
+            self.t_fin.setText(f"<b>Listo:</b> {r.get('ok', 0)} bien, {r.get('aviso', 0)} avisos, {r.get('falla', 0)} "
+                               f"fallas. Pulsa «Copiar resultado» y pégamelo en el chat, o mándame el archivo "
+                               f"<code>{d.get('archivo', '')}</code>.")
+            self.b_copiar.setEnabled(True)
+            print("\n" + self.texto + f"\n\nReporte: {d.get('archivo', '')}", flush=True)
+            if self.cerrar_al_terminar:
+                QApplication.instance().quit()
+
+    def closeEvent(self, e):
+        if self.hilo.isRunning():
+            r = QMessageBox.question(self, "Autoprueba", "La autoprueba sigue corriendo. ¿Esperar a que termine?")
+            if r == QMessageBox.Yes:
+                e.ignore()
+                return
+        super().closeEvent(e)

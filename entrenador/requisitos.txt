@@ -1,0 +1,13 @@
+# Versiones fijas del entorno de entrenamiento (.venv). PyTorch se instala aparte,
+# con la versión de CUDA que acepte tu driver (ver nitido/instalar.py).
+# Si cambias este archivo, el Entrenador vuelve a preparar el entorno al abrirse.
+pip==25.1.1
+PySide6==6.9.1
+psutil==7.0.0
+nvidia-ml-py==12.575.51
+numpy==2.2.6
+pillow==11.3.0
+opencv-python-headless==4.11.0.86
+onnx==1.18.0
+onnxruntime==1.22.0
+qrcode==8.2

@@ -1,50 +1,82 @@
 #!/usr/bin/env bash
-# Nítido · Entrenador: instala todo en un entorno virtual (.venv) dentro de esta carpeta.
-# No toca el Python del sistema. Para borrarlo todo basta con borrar la carpeta .venv.
-#   bash instalar.sh
+# Prepara el Nítido Entrenador. Se corre una vez (y de nuevo si cambia requisitos.txt):
+#   bash instalar.sh          instala con la tarjeta NVIDIA si el driver responde
+#   bash instalar.sh --cpu    instala solo para procesador
+# Crea .venv aquí mismo, instala PyTorch con la CUDA que acepte tu driver y lo demás con
+# versiones fijas, revisa que PyTorch vea la GTX 1650 y crea el acceso en el menú de aplicaciones.
 set -euo pipefail
-cd "$(dirname "$0")"
+cd "$(dirname "$(readlink -f "$0")")"
+mkdir -p registros
+LOG="registros/instalar-$(date +%Y%m%d-%H%M%S).log"
+exec > >(tee -a "$LOG") 2>&1
 
-echo "== Revisando la tarjeta NVIDIA"
-if command -v nvidia-smi >/dev/null; then
-  nvidia-smi --query-gpu=name,memory.total,driver_version --format=csv,noheader || true
+decir() { printf '\n== %s\n' "$*"; }
+falla() { printf '\n✕ %s\n  Registro: %s\n' "$*" "$LOG"; exit 1; }
+
+PY="${PYTHON:-python3}"
+command -v "$PY" >/dev/null || falla "No encontré python3."
+"$PY" -c 'import sys; sys.exit(sys.version_info < (3, 10))' \
+  || falla "Necesito Python 3.10 o más nuevo; tienes $("$PY" -V 2>&1)."
+
+decir "Sistema"
+"$PY" -V
+grep -m1 PRETTY_NAME /etc/os-release 2>/dev/null | cut -d= -f2 | tr -d '"' || true
+df -h . | tail -1 | awk '{print "Espacio libre aquí: " $4 " (se necesitan unos 6 GB)"}'
+
+decir "Entorno virtual (.venv)"
+if [ ! -x .venv/bin/python ] || ! .venv/bin/python -m pip --version >/dev/null 2>&1; then
+  rm -rf .venv
+  if ! "$PY" -m venv .venv; then
+    rm -rf .venv
+    V=$("$PY" -c 'import sys; print("%d.%d" % sys.version_info[:2])')
+    falla "Falta el módulo venv. Instálalo con:  sudo apt install python$V-venv   y vuelve a correr: bash instalar.sh"
+  fi
+  echo "Creado en $(pwd)/.venv"
 else
-  echo "No encontré nvidia-smi. En Pop!_OS instala el controlador con:"
-  echo "    sudo apt install system76-driver-nvidia"
-  echo "y reinicia. (Sin él se puede entrenar en el procesador, pero es mucho más lento.)"
+  echo "Ya existe; lo actualizo."
+fi
+VPY=.venv/bin/python
+"$VPY" -m pip install -q --disable-pip-version-check "$(grep -E '^pip==' requisitos.txt)"
+
+decir "Tarjeta NVIDIA"
+CUDA=""
+if command -v nvidia-smi >/dev/null && nvidia-smi >/dev/null 2>&1; then
+  nvidia-smi --query-gpu=name,driver_version,memory.total --format=csv,noheader
+  CUDA=$(nvidia-smi | sed -n 's/.*CUDA Version: *\([0-9.]*\).*/\1/p' | head -1)
+  echo "CUDA que acepta el driver: ${CUDA:-desconocida}"
+else
+  echo "nvidia-smi no responde: instalo PyTorch para procesador."
+fi
+if command -v system76-power >/dev/null; then
+  echo "Modo de gráficos: $(system76-power graphics 2>/dev/null || echo 'no se pudo leer')"
+fi
+if [ "${1:-}" = "--cpu" ]; then
+  CUDA=""
+  echo "Pediste --cpu: instalo PyTorch para procesador."
+fi
+read -r IDX TORCH TV < <("$VPY" -c 'import sys; from nitido import instalar as i; print(i.elegir_indice(sys.argv[1] or None), i.TORCH, i.TORCHVISION)' "$CUDA")
+
+decir "PyTorch $TORCH ($IDX): la descarga puede pesar 2–3 GB"
+"$VPY" -m pip install --disable-pip-version-check "torch==$TORCH" "torchvision==$TV" \
+  --index-url "https://download.pytorch.org/whl/$IDX" \
+  || falla "No se pudo instalar PyTorch. Revisa tu conexión y vuelve a correr: bash instalar.sh"
+
+decir "Lo demás (requisitos.txt)"
+"$VPY" -m pip install --disable-pip-version-check -r requisitos.txt \
+  || falla "No se pudieron instalar las dependencias. Revisa tu conexión y vuelve a correr: bash instalar.sh"
+
+decir "¿PyTorch ve la GTX 1650?"
+"$VPY" -m nitido.revisar "$IDX"
+
+decir "Acceso en el menú de aplicaciones"
+"$VPY" -c 'from nitido import acceso; print("Creado:", acceso.crear_acceso())'
+
+if [ "${XDG_SESSION_TYPE:-}" != "wayland" ] && ! ldconfig -p 2>/dev/null | grep -q 'libxcb-cursor.so.0'; then
+  echo
+  echo "Aviso: falta libxcb-cursor0, que Qt necesita en sesiones X11. Instálala con:"
+  echo "  sudo apt install libxcb-cursor0"
 fi
 
-PY=${PYTHON:-python3}
-"$PY" -c 'import sys; assert sys.version_info >= (3, 10), "Hace falta Python 3.10 o más nuevo"'
-if ! "$PY" -c 'import venv, ensurepip' 2>/dev/null; then
-  echo "Falta el módulo venv. Instálalo con:  sudo apt install python3-venv"
-  exit 1
-fi
-
-echo "== Creando el entorno virtual (.venv)"
-[ -d .venv ] || "$PY" -m venv .venv
-. .venv/bin/activate
-python -m pip install --upgrade pip wheel
-
-echo "== PyTorch con CUDA (para la GTX 1650)"
-# las ruedas de PyTorch traen su propio CUDA: solo hace falta el controlador de NVIDIA
-pip install "torch==2.5.1" "torchvision==0.20.1" --index-url https://download.pytorch.org/whl/cu121
-
-echo "== El resto"
-pip install -r requirements.txt
-
-echo "== Modelo que encuentra la piel (MediaPipe, Apache-2.0)"
-mkdir -p modelos_base
-if [ ! -s modelos_base/selfie_multiclass.tflite ]; then
-  curl -fL --retry 3 -o modelos_base/selfie_multiclass.tflite \
-    "https://storage.googleapis.com/mediapipe-models/image_segmenter/selfie_multiclass_256x256/float32/latest/selfie_multiclass_256x256.tflite"
-fi
-
-echo "== Prueba rápida"
-python - <<'PY'
-import torch
-ok = torch.cuda.is_available()
-print("PyTorch", torch.__version__, "· tarjeta:", torch.cuda.get_device_name(0) if ok else "no (se usará el procesador)")
-PY
-echo
-echo "Listo. Para abrir el entrenador:  bash entrenar.sh"
+decir "Listo"
+echo "Abre «Nítido Entrenador» desde el menú de aplicaciones, o con: python3 nitido_entrenador.py"
+echo "Registro: $LOG"

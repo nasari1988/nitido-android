@@ -1,0 +1,296 @@
+"""Autoprueba: revisa la app de punta a punta con datos inventados (nunca con tus fotos) y deja un
+reporte en registros/autoprueba-*.txt para que me lo mandes. Sin Qt: se puede correr desde la ventana
+(Herramientas › Autoprueba) o desde la terminal (python3 nitido_entrenador.py --autoprueba)."""
+import json
+import multiprocessing as mp
+import os
+import platform
+import queue
+import shutil
+import tempfile
+import time
+import traceback
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+from . import VERSION, instalar, rutas, sistema
+
+ICONO = {"ok": "✓", "aviso": "!", "falla": "✕", "omitido": "–"}
+
+
+class Prueba:
+    def __init__(self, avisar):
+        self.avisar = avisar
+        self.resultados = []
+
+    def registrar(self, nombre, estado, detalle, t0):
+        r = {"nombre": nombre, "estado": estado, "detalle": detalle, "segundos": round(time.time() - t0, 1)}
+        self.resultados.append(r)
+        self.avisar("resultado", r)
+
+    def paso(self, nombre, func):
+        self.avisar("inicio", {"nombre": nombre})
+        t0 = time.time()
+        try:
+            estado, detalle = func()
+        except Exception as e:  # noqa: BLE001
+            estado, detalle = "falla", f"{e.__class__.__name__}: {e}\n{traceback.format_exc(limit=4)}"
+        self.registrar(nombre, estado, detalle, t0)
+        return estado
+
+
+def correr(avisar=lambda tipo, datos: None, con_sdk=True, vueltas=12):
+    """Corre todas las pruebas. Devuelve (resultados, ruta del reporte .txt)."""
+    pr = Prueba(avisar)
+    tmp = Path(tempfile.mkdtemp(prefix="nitido-autoprueba-"))
+    proy = tmp / "proyecto"
+    datos = {}
+
+    def log(t):
+        avisar("log", {"texto": t})
+
+    # 1 · entorno
+    def entorno():
+        m = instalar.leer_marca() or {}
+        import torch
+        d = f"Python {platform.python_version()} · PyTorch {torch.__version__} (CUDA {torch.version.cuda}) · " \
+            f"índice {m.get('indice')} · {sistema.os_release()['nombre']}"
+        if not instalar.marca_vigente():
+            return "aviso", d + " · el entorno no coincide con requisitos.txt: corre bash instalar.sh"
+        return "ok", d
+    pr.paso("Entorno", entorno)
+
+    # 2 · tarjeta
+    def gpu():
+        g = instalar.probar_gpu()
+        datos["gpu"] = g
+        nv = sistema.nvidia()
+        modo = sistema.modo_graficos()
+        if g.get("disponible") and g.get("prueba"):
+            return "ok", f"{g['nombre']} · {g['capacidad']} · {g['vram_gb']} GB · driver {nv.get('driver')} · " \
+                         f"modo {modo}"
+        return "aviso", "PyTorch no ve la tarjeta (se entrena con el procesador): " + \
+            (g.get("error") or "") + " · " + " ".join(sistema.consejos_gpu(nv, modo, torch_ve=False))
+    pr.paso("Tarjeta NVIDIA", gpu)
+
+    # 3 · sensores
+    def sensores():
+        from .sensores import Sensores
+        s = Sensores()
+        time.sleep(0.5)
+        d = s.leer()
+        s.cerrar()
+        faltan = [n for k, n in (("cpu_c", "temp. CPU"), ("ram_c", "temp. RAM"), ("gpu_pct", "uso GPU"),
+                                 ("gpu_c", "temp. GPU"), ("vram_total_gb", "VRAM")) if d.get(k) is None]
+        txt = ", ".join(f"{k}={v:.1f}" if isinstance(v, float) else f"{k}={v}" for k, v in d.items())
+        if s.error_nvml:
+            txt += f" · NVML: {s.error_nvml}"
+        sin_gpu = not (datos.get("gpu") or {}).get("disponible")
+        grave = [f for f in faltan if f != "temp. RAM" and not (sin_gpu and f in ("uso GPU", "temp. GPU", "VRAM"))]
+        return ("aviso" if grave else "ok"), txt + (f" · sin sensor: {', '.join(faltan)}" if faltan else "")
+    pr.paso("Monitor (sensores)", sensores)
+
+    # 4 · datos inventados y preparación
+    def preparar():
+        from . import fotos, preparar as P, sintetico
+        esp = sintetico.crear(tmp / "datos")
+        pares, sa, sd = fotos.emparejar(tmp / "datos" / "antes", tmp / "datos" / "despues")
+        idx = P.preparar_todo(proy, [(n, str(a), str(d)) for n, a, d in pares], 256)
+        por = {e["nombre"]: e for e in idx["pares"]}
+        problemas = []
+        if len(pares) != 12 or [p.name for p in sa + sd] != [esp["sin_pareja"]]:
+            problemas.append(f"emparejado: {len(pares)} pares, sin pareja {[p.name for p in sa + sd]}")
+        m = por[esp["movida"]]
+        if m["estado"] != "corregido":
+            problemas.append(f"la foto movida quedó «{m['estado']}»: {m['detalle']}")
+        else:
+            datos["mov"] = m["detalle"]
+        if por[esp["otro_tamano"]]["estado"] == "apartado":
+            problemas.append("la de otro tamaño quedó apartada")
+        apartados = [e["nombre"] for e in idx["pares"] if e["estado"] == "apartado"]
+        if apartados:
+            problemas.append(f"apartados: {apartados}")
+        estados = {k: sum(1 for e in idx["pares"] if e["estado"] == k) for k in ("ok", "corregido", "apartado")}
+        txt = f"{len(pares)} pares, 1 sin pareja · {estados} · movida: {m['detalle']} (se movió 9,8 px y 0,6°)"
+        return ("falla" if problemas else "ok"), txt + ("" if not problemas else " · " + " · ".join(problemas))
+    if pr.paso("Preparación automática (emparejar, alinear, rellenar)", preparar) == "falla":
+        return _terminar(pr, tmp, avisar)
+
+    # 5 · entrenamiento en proceso aparte, con memoria llena simulada y pausa/reanudar
+    def entrenar():
+        from . import entrenar as E
+        ctx = mp.get_context("spawn")
+        q, o = ctx.Queue(), ctx.Queue()
+        usar_cpu = not (datos.get("gpu") or {}).get("disponible")
+        os.environ["NITIDO_FORZAR_OOM"] = "1"
+        p = ctx.Process(target=E.proceso, args=(str(proy), {"lado": 256, "vueltas": vueltas, "lote": 4, "base": 16,
+                                                             "usar_cpu": usar_cpu}, q, o))
+        p.start()
+        os.environ.pop("NITIDO_FORZAR_OOM", None)
+        vio_oom = pausado = reanudado = False
+        fin, hist, t0 = None, [], time.time()
+        while True:
+            try:
+                m = q.get(timeout=900)
+            except queue.Empty:
+                p.terminate()
+                return "falla", "el entrenamiento no respondió en 15 minutos"
+            if m["tipo"] == "lote":
+                vio_oom = True
+            elif m["tipo"] == "log":
+                log("  " + m["texto"])
+            elif m["tipo"] == "vuelta":
+                hist = m["historial"]
+                if m["vuelta"] == 2 and not pausado:
+                    o.put("pausar")
+            elif m["tipo"] == "estado" and m["estado"] == "pausado":
+                pausado = True
+                o.put("reanudar")
+            elif m["tipo"] == "estado" and m["estado"] == "entrenando" and pausado:
+                reanudado = True
+            elif m["tipo"] in ("fin", "error"):
+                fin = m
+                break
+        p.join(30)
+        if fin["tipo"] == "error":
+            return "falla", fin["texto"] + "\n" + fin.get("detalle", "")
+        mejor = max(hist) if hist else float("nan")
+        datos["seg_vuelta"] = (time.time() - t0) / max(1, len(hist))
+        problemas = [t for c, t in ((vio_oom, "no bajó el lote ante memoria llena"), (pausado, "no pausó"),
+                                    (reanudado, "no reanudó"),
+                                    ((proy / "modelo" / "mejor.pt").exists(), "no guardó mejor.pt"),
+                                    (len(hist) == vueltas, f"hizo {len(hist)} de {vueltas} vueltas")) if not c]
+        txt = f"{'procesador' if usar_cpu else 'tarjeta'} · {len(hist)} vueltas · parecido: " + \
+              " → ".join(f"{v:.0f} %" for v in hist[:: max(1, len(hist) // 6)]) + f" · mejor {mejor:.1f} % · " \
+              f"{datos['seg_vuelta']:.1f} s por vuelta (256×256)"
+        if problemas:
+            return "falla", txt + " · " + ", ".join(problemas)
+        return ("ok" if mejor >= 30 else "aviso"), txt + ("" if mejor >= 30 else " · aprendió poco")
+    if pr.paso("Entrenamiento (proceso aparte, lote automático, pausa y reanudar)", entrenar) == "falla":
+        return _terminar(pr, tmp, avisar)
+
+    # 6 · aplicar a una foto nueva
+    def aplicar():
+        import numpy as np
+
+        from . import aplicar as A, modelo as M, sintetico
+        import torch
+        disp = "cuda" if (datos.get("gpu") or {}).get("disponible") else "cpu"
+        net, _ = M.cargar(proy / "modelo" / "mejor.pt", disp)
+        antes, objetivo, persona = sintetico.foto_de_prueba()
+        with torch.no_grad():
+            out = A.aplicar(net, antes, 256, disp)
+        f = lambda z: z.astype(np.float32) / 255  # noqa: E731
+        fondo = persona < 0.05
+        cambio_fondo = float(np.abs(f(out) - f(antes))[fondo].mean())
+        err_antes = float(np.abs(f(antes) - f(objetivo))[persona > 0.95].mean())
+        err_modelo = float(np.abs(f(out) - f(objetivo))[persona > 0.95].mean())
+        aprendido = 100 * (1 - err_modelo / err_antes)
+        txt = f"foto 1200×800 nunca vista · persona: {aprendido:.0f} % de la edición · fondo cambió " \
+              f"{cambio_fondo * 255:.1f}/255 en promedio"
+        return ("ok" if aprendido > 25 and cambio_fondo < 0.02 else "aviso"), txt
+    pr.paso("Aplicar a una foto nueva (resolución completa)", aplicar)
+
+    # 7 · conversión
+    def convertir():
+        from . import convertir as C
+        from .convertir import sdk
+        pasos = {}
+        r = C.convertir(proy, lambda t: log("  " + t), lambda k, e, t="": pasos.__setitem__(k, (e, t)),
+                        sin_sdk_ok=True)
+        txt = " · ".join(f"{k}: {e}{(' (' + t + ')') if t else ''}" for k, (e, t) in pasos.items())
+        if r is None:
+            if con_sdk and not sdk.estado()["listo"]:
+                return "aviso", txt + " · SDK de Qualcomm no instalado: instálalo en el paso 5 y repite la " \
+                                      "autoprueba para probar la compilación"
+            return "ok", txt
+        js = json.loads((Path(r) / "mi_edicion_ctx.onnx.json").read_text())
+        faltan = [k for k in ("graph", "inputs", "outputs", "quant", "info") if k not in js]
+        return ("falla" if faltan else "ok"), txt + f" · archivos en {r}" + (f" · faltan claves {faltan}" if faltan else "")
+    pr.paso("Conversión para la NPU (ONNX, cuantización, comparación, QAIRT)", convertir)
+
+    # 8 · Wi-Fi
+    def wifi():
+        import hashlib
+
+        from . import enviar
+        archivos = sorted((proy / "npu").rglob("*.onnx"))[:3]
+        s = enviar.Servidor(archivos, "autoprueba", lambda t: log("  " + t), ip="127.0.0.1")
+        try:
+            m = json.load(urllib.request.urlopen(s.url, timeout=10))
+            ok = all(hashlib.sha256(urllib.request.urlopen(a["url"], timeout=30).read()).hexdigest() == a["sha256"]
+                     for a in m["archivos"])
+            try:
+                urllib.request.urlopen(s.url, timeout=10)
+                unico = False
+            except urllib.error.HTTPError as e:
+                unico = e.code == 410
+            real = enviar.ip_local()
+        finally:
+            s.detener()
+        problemas = [t for c, t in ((ok, "huella sha256 distinta"), (unico, "la clave sirvió dos veces")) if not c]
+        return ("falla" if problemas else "ok"), f"{len(m['archivos'])} archivos bajados y verificados · clave de un " \
+                                                 f"solo uso · IP en tu red: {real}" + \
+            (" · " + ", ".join(problemas) if problemas else "")
+    pr.paso("Envío por Wi-Fi (servidor, QR, clave de un solo uso)", wifi)
+
+    # 9 · cuánto aguanta la tarjeta al tamaño real
+    def rendimiento():
+        import torch
+
+        from . import modelo as M
+        if not (datos.get("gpu") or {}).get("disponible"):
+            return "omitido", "sin tarjeta"
+        net = M.MiEdicion(24).cuda()
+        opt = torch.optim.Adam(net.parameters())
+        res = []
+        for lado in (512, 768, 1024):
+            for lote in (4, 2, 1):
+                torch.cuda.empty_cache()
+                torch.cuda.reset_peak_memory_stats()
+                try:
+                    x = torch.rand(lote, 4, lado, lado, device="cuda")
+                    t0 = time.time()
+                    for _ in range(3):
+                        with torch.autocast("cuda", dtype=torch.float16):
+                            y = net(x).float().mean()
+                        opt.zero_grad()
+                        y.backward()
+                        opt.step()
+                    torch.cuda.synchronize()
+                    s = (time.time() - t0) / 3 / lote
+                    res.append(f"{lado}: lote {lote} cabe ({torch.cuda.max_memory_allocated() / 1e9:.1f} GB, "
+                               f"{s:.2f} s por ejemplo)")
+                    break
+                except torch.cuda.OutOfMemoryError:
+                    del x
+                    continue
+            else:
+                res.append(f"{lado}: no cabe ni con lote 1")
+        return "ok", " · ".join(res)
+    pr.paso("Rendimiento de la tarjeta (512, 768, 1024)", rendimiento)
+
+    return _terminar(pr, tmp, avisar)
+
+
+def _terminar(pr, tmp, avisar):
+    rutas.REGISTROS.mkdir(parents=True, exist_ok=True)
+    fecha = time.strftime("%Y%m%d-%H%M%S")
+    nv = sistema.nvidia()
+    cab = [f"NÍTIDO ENTRENADOR · AUTOPRUEBA {fecha} · app {VERSION}",
+           f"{sistema.os_release()['nombre']} · Python {platform.python_version()} · "
+           f"GPU {nv.get('nombre', '—')} · driver {nv.get('driver', '—')} · CUDA {nv.get('cuda_max', '—')} · "
+           f"modo de gráficos {sistema.modo_graficos()} · sesión {sistema.sesion() or '?'}", ""]
+    lineas = [f"{ICONO[r['estado']]} {r['nombre']} ({r['segundos']} s)\n    {r['detalle']}" for r in pr.resultados]
+    resumen = {k: sum(1 for r in pr.resultados if r["estado"] == k) for k in ICONO}
+    pie = ["", f"Resumen: {resumen['ok']} bien, {resumen['aviso']} avisos, {resumen['falla']} fallas, "
+               f"{resumen['omitido']} omitidas"]
+    texto = "\n".join(cab + lineas + pie)
+    txt = rutas.REGISTROS / f"autoprueba-{fecha}.txt"
+    txt.write_text(texto, encoding="utf-8")
+    (rutas.REGISTROS / f"autoprueba-{fecha}.json").write_text(
+        json.dumps({"resultados": pr.resultados, "resumen": resumen}, indent=1, ensure_ascii=False), encoding="utf-8")
+    shutil.rmtree(tmp, ignore_errors=True)
+    avisar("fin", {"texto": texto, "archivo": str(txt), "resumen": resumen})
+    return pr.resultados, txt
