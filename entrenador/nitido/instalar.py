@@ -36,36 +36,21 @@ def huella():
     return h.hexdigest()[:16]
 
 
-def pasos(etiqueta):
-    """(fila de la ventana, texto, comando) en orden."""
-    py = str(rutas.VENV_PY)
-    pip = [py, "-m", "pip", "install", "--disable-pip-version-check"]
-    return [
-        ("torch", "Preparando pip…", pip + [rutas.pin_de("pip")]),
-        ("torch", f"Descargando PyTorch {TORCH} ({etiqueta})…",
-         pip + ["--progress-bar", "raw", f"torch=={TORCH}", f"torchvision=={TORCHVISION}",
-                "--index-url", url_indice(etiqueta)]),
-        ("deps", "Instalando lo demás…", pip + ["--progress-bar", "raw", "-r", str(rutas.REQUISITOS)]),
-    ]
-
-
-# Se corre dentro del venv en un proceso aparte; la última línea es JSON
-PRUEBA_GPU = r"""
-import json
-d = {}
-try:
-    import torch
-    d = {"torch": torch.__version__, "cuda": torch.version.cuda, "disponible": torch.cuda.is_available()}
-    if d["disponible"]:
-        d["nombre"] = torch.cuda.get_device_name(0)
-        d["capacidad"] = "sm_%d%d" % torch.cuda.get_device_capability(0)
-        d["vram_gb"] = round(torch.cuda.get_device_properties(0).total_memory / 1e9, 2)
-        x = torch.randn(512, 512, device="cuda", dtype=torch.float16)
-        d["prueba"] = bool(torch.isfinite((x @ x).sum()).item())
-except Exception as e:
-    d["error"] = repr(e)
-print(json.dumps(d))
-"""
+def probar_gpu():
+    """Dentro del venv: ¿PyTorch ve la tarjeta y puede multiplicar en ella?"""
+    d = {}
+    try:
+        import torch
+        d = {"torch": torch.__version__, "cuda": torch.version.cuda, "disponible": torch.cuda.is_available()}
+        if d["disponible"]:
+            d["nombre"] = torch.cuda.get_device_name(0)
+            d["capacidad"] = "sm_%d%d" % torch.cuda.get_device_capability(0)
+            d["vram_gb"] = round(torch.cuda.get_device_properties(0).total_memory / 1e9, 2)
+            x = torch.randn(512, 512, device="cuda", dtype=torch.float16)
+            d["prueba"] = bool(torch.isfinite((x @ x).sum()).item())
+    except Exception as e:  # noqa: BLE001  (cualquier fallo se reporta, no se revienta)
+        d["error"] = repr(e)
+    return d
 
 
 def leer_marca():

@@ -1,0 +1,238 @@
+"""Entrenamiento en un proceso aparte (la ventana nunca se congela). Habla con la ventana por dos colas:
+  salida: dicts {"tipo": "log"|"progreso"|"vuelta"|"ejemplo"|"estado"|"fin"|"error", ...}
+  ordenes: "pausar" | "reanudar" | "detener"
+Guarda en <proyecto>/modelo/: ultima.pt (para reanudar), mejor.pt (la vuelta más parecida) e historial.json.
+"""
+import io
+import json
+import math
+import os
+import queue
+import random
+import time
+import traceback
+from pathlib import Path
+
+import numpy as np
+from PIL import Image
+
+AJUSTES_BASE = {"lado": 1024, "vueltas": 80, "lote": 4, "base": 24, "lr": 1e-3, "espejo": True, "giros": True,
+                "usar_cpu": False, "semilla": 7}
+
+
+def _cargar_png(ruta):
+    return np.asarray(Image.open(ruta))
+
+
+class _Pares:
+    def __init__(self, carpeta, entradas, espejo, giros, aumentar):
+        self.carpeta, self.entradas = Path(carpeta), entradas
+        self.espejo, self.giros, self.aumentar = espejo, giros, aumentar
+
+        self.variantes = (2 if (espejo and aumentar) else 1) * (4 if (giros and aumentar) else 1)
+
+    def __len__(self):
+        # cada vuelta ve cada par en todas sus variantes (pares × variantes = ejemplos por vuelta)
+        return len(self.entradas) * self.variantes
+
+    def __getitem__(self, i):
+        import torch
+        i, var = divmod(i, self.variantes)
+        c = self.entradas[i]["clave"]
+        a = _cargar_png(self.carpeta / f"{c}_a.png")
+        d = _cargar_png(self.carpeta / f"{c}_d.png")
+        m = _cargar_png(self.carpeta / f"{c}_m.png")
+        t = torch.from_numpy(np.concatenate([a, d, m[..., None]], 2)).permute(2, 0, 1).float() / 255
+        if self.variantes > 1:
+            espejo, giro = divmod(var, 4) if self.giros and self.espejo else \
+                ((var, 0) if self.espejo else (0, var))
+            if espejo:
+                t = torch.flip(t, [2])
+            if giro:
+                t = torch.rot90(t, giro, [1, 2])
+        return t  # 7 canales: antes(3) después(3) máscara(1)
+
+
+def _png(t):
+    """Tensor 3×H×W 0–1 → PNG chico (para la ventana)."""
+    arr = (t.clamp(0, 1).permute(1, 2, 0).cpu().numpy() * 255).round().astype(np.uint8)
+    im = Image.fromarray(arr)
+    im.thumbnail((420, 420))
+    b = io.BytesIO()
+    im.save(b, "PNG")
+    return b.getvalue()
+
+
+def parecido(pred, antes, despues, m):
+    """Cuánto de tu edición reproduce el modelo, en %: 0 = deja la foto como estaba,
+    100 = igual a tu «después». Solo dentro de la foto (sin relleno). None si el par casi no cambió."""
+    n = (m.sum() * 3).clamp(min=1)
+    err_modelo = ((pred - despues).abs() * m).sum() / n
+    err_sin_tocar = ((antes - despues).abs() * m).sum() / n
+    if float(err_sin_tocar) < 1e-4:
+        return None
+    return float(100 * (1 - err_modelo / err_sin_tocar))
+
+
+def proceso(carpeta_proyecto, ajustes, salida, ordenes, reanudar=False):
+    """Punto de entrada del proceso hijo."""
+    try:
+        _entrenar(Path(carpeta_proyecto), dict(AJUSTES_BASE, **ajustes), salida, ordenes, reanudar)
+    except Exception as e:  # noqa: BLE001
+        salida.put({"tipo": "error", "texto": f"{e.__class__.__name__}: {e}", "detalle": traceback.format_exc()})
+
+
+def _entrenar(carpeta, aj, salida, ordenes, reanudar):
+    import torch
+    from torch.utils.data import DataLoader
+
+    from . import modelo as M
+
+    def log(t):
+        salida.put({"tipo": "log", "texto": t})
+
+    random.seed(aj["semilla"])
+    torch.manual_seed(aj["semilla"])
+    indice = json.loads((carpeta / "preparados" / "indice.json").read_text(encoding="utf-8"))
+    if indice["lado"] != aj["lado"]:
+        raise RuntimeError(f"los pares están preparados a {indice['lado']} y se pidió {aj['lado']}; vuelve al paso 1")
+    buenos = [e for e in indice["pares"] if e["estado"] != "apartado"]
+    entreno = [e for e in buenos if not e.get("reservado")]
+    prueba = [e for e in buenos if e.get("reservado")] or buenos[:1]
+    if not entreno:
+        raise RuntimeError("no hay pares listos para entrenar")
+    cuda = torch.cuda.is_available() and not aj["usar_cpu"]
+    disp = torch.device("cuda" if cuda else "cpu")
+    if not cuda:
+        torch.set_num_threads(max(1, (os.cpu_count() or 2) - 1))
+    log(f"entrenando en {'la tarjeta: ' + torch.cuda.get_device_name(0) if cuda else 'el procesador'} · "
+        f"{len(entreno)} pares para entrenar, {len(prueba)} para medir · {aj['lado']}×{aj['lado']}")
+
+    dir_modelo = carpeta / "modelo"
+    dir_modelo.mkdir(exist_ok=True)
+    net = M.MiEdicion(base=aj["base"]).to(disp)
+    opt = torch.optim.Adam(net.parameters(), lr=aj["lr"])
+    escala = torch.amp.GradScaler("cuda", enabled=cuda)
+    vuelta0, mejor, historial, lote = 0, float("-inf"), [], aj["lote"]
+    ultima = dir_modelo / "ultima.pt"
+    if reanudar and ultima.exists():
+        datos = torch.load(ultima, map_location=disp, weights_only=True)
+        net.load_state_dict(datos["estado"])
+        opt.load_state_dict(datos["opt"])
+        if "escala" in datos and cuda:
+            escala.load_state_dict(datos["escala"])
+        vuelta0, mejor, historial = datos["vuelta"] + 1, datos["mejor"], list(datos["historial"])
+        lote = datos.get("lote", lote)
+        log(f"reanudando desde la vuelta {vuelta0} (mejor hasta ahora: {mejor:.2f} %)")
+    sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(1, aj["vueltas"]), eta_min=aj["lr"] * 0.05)
+    for _ in range(vuelta0):
+        sched.step()
+
+    ds = _Pares(carpeta / "preparados", entreno, aj["espejo"], aj["giros"], True)
+    ds_prueba = _Pares(carpeta / "preparados", prueba, False, False, False)
+    forzar_oom = os.environ.get("NITIDO_FORZAR_OOM") == "1"
+
+    def cargador(n):
+        return DataLoader(ds, batch_size=min(n, len(ds)), shuffle=True, drop_last=False,
+                          num_workers=min(2, os.cpu_count() or 1), persistent_workers=False, pin_memory=cuda)
+
+    def guardar_ultima(v):
+        M.guardar(ultima, net, {"opt": opt.state_dict(), "escala": escala.state_dict(), "vuelta": v,
+                                "mejor": mejor, "historial": historial, "lote": lote, "lado": aj["lado"]})
+
+    def revisar_ordenes(v):
+        """True = seguir; False = detener. Pausar guarda y espera."""
+        try:
+            o = ordenes.get_nowait()
+        except queue.Empty:
+            return True
+        if o == "detener":
+            return False
+        if o == "pausar":
+            guardar_ultima(v - 1)
+            salida.put({"tipo": "estado", "estado": "pausado"})
+            log("pausado: se guardó la última vuelta completa")
+            while True:
+                o = ordenes.get()
+                if o == "reanudar":
+                    salida.put({"tipo": "estado", "estado": "entrenando"})
+                    log("reanudado")
+                    return True
+                if o == "detener":
+                    return False
+        return True
+
+    salida.put({"tipo": "estado", "estado": "entrenando"})
+    t_inicio = time.time()
+    v = vuelta0
+    while v < aj["vueltas"]:
+        net.train()
+        n_batches = math.ceil(len(ds) / min(lote, len(ds)))
+        try:
+            for b, t in enumerate(cargador(lote)):
+                if not revisar_ordenes(v):
+                    guardar_ultima(v - 1)
+                    salida.put({"tipo": "fin", "motivo": "detenido", "mejor": mejor})
+                    return
+                t = t.to(disp, non_blocking=True)
+                x, objetivo = torch.cat([t[:, :3], t[:, 6:7]], 1), t[:, 3:6]
+                m = t[:, 6:7]
+                if forzar_oom and cuda:
+                    forzar_oom = False
+                    raise torch.cuda.OutOfMemoryError("prueba: memoria de video llena (simulada)")
+                if forzar_oom and not cuda:
+                    forzar_oom = False
+                    raise MemoryError("prueba: memoria llena (simulada)")
+                with torch.autocast("cuda", dtype=torch.float16, enabled=cuda):
+                    # sin recortar a 0–1 aquí: el recorte frena el aprendizaje (solo se recorta al aplicar)
+                    # L1 + MSE: el MSE saca al modelo de «no cambiar nada» mucho más rápido que L1 solo
+                    pred = x[:, :3] + net(x).float()
+                    err, n = (pred - objetivo) * m, (m.sum() * 3).clamp(min=1)
+                    perdida = err.abs().sum() / n + 10 * (err ** 2).sum() / n
+                opt.zero_grad(set_to_none=True)
+                escala.scale(perdida).backward()
+                escala.step(opt)
+                escala.update()
+                hechos = (v - vuelta0) * n_batches + b + 1
+                total = (aj["vueltas"] - vuelta0) * n_batches
+                eta = (time.time() - t_inicio) / hechos * (total - hechos)
+                salida.put({"tipo": "progreso", "vuelta": v + 1, "vueltas": aj["vueltas"], "lote_n": b + 1,
+                            "lotes": n_batches, "lote": lote, "eta_s": eta, "perdida": float(perdida)})
+        except (torch.cuda.OutOfMemoryError, MemoryError):
+            if cuda:
+                torch.cuda.empty_cache()
+            if lote <= 1:
+                raise RuntimeError("no cabe ni con lote 1: baja el tamaño de trabajo en Entrenamiento › Ajustes")
+            lote = max(1, lote // 2)
+            log(f"memoria llena → bajo el lote a {lote} y repito la vuelta {v + 1}")
+            salida.put({"tipo": "lote", "lote": lote})
+            continue
+
+        # medir el parecido con los pares reservados
+        net.eval()
+        vals, ejemplo = [], None
+        with torch.no_grad(), torch.autocast("cuda", dtype=torch.float16, enabled=cuda):
+            for i in range(len(ds_prueba)):
+                t = ds_prueba[i][None].to(disp)
+                x, objetivo, m = torch.cat([t[:, :3], t[:, 6:7]], 1), t[:, 3:6], t[:, 6:7]
+                pred = M.aplicar_correccion(x, net(x)).float()
+                p_i = parecido(pred, x[:, :3].float(), objetivo, m)
+                if p_i is not None:
+                    vals.append(p_i)
+                if ejemplo is None:
+                    ejemplo = (x[0, :3].float(), objetivo[0], pred[0])
+        p = float(np.mean(vals)) if vals else 0.0
+        historial.append(round(p, 3))
+        es_mejor = p > mejor
+        if es_mejor:
+            mejor = p
+            M.guardar(dir_modelo / "mejor.pt", net, {"vuelta": v, "parecido": p, "lado": aj["lado"]})
+        guardar_ultima(v)
+        (dir_modelo / "historial.json").write_text(json.dumps({"parecido": historial, "mejor": mejor}), encoding="utf-8")
+        sched.step()
+        salida.put({"tipo": "vuelta", "vuelta": v + 1, "parecido": p, "mejor": mejor, "es_mejor": es_mejor,
+                    "historial": historial})
+        salida.put({"tipo": "ejemplo", "vuelta": v + 1, "png": [_png(z) for z in ejemplo]})
+        log(f"vuelta {v + 1}: parecido {p:.2f} %" + (" · nueva mejor, guardada" if es_mejor else f" (mejor {mejor:.2f} %)"))
+        v += 1
+    salida.put({"tipo": "fin", "motivo": "terminado", "mejor": mejor})

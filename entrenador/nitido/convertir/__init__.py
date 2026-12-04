@@ -1,0 +1,234 @@
+"""Del modelo entrenado a los 3 archivos que baja el teléfono, igual que ci/npu_build.sh de Nítido:
+exportar ONNX → calibrar y simular la cuantización → qairt-converter → qairt-quantizer (W8A16) →
+qnn-context-binary-generator (v73, O3; si falla, O2) → EPContext → empaquetar con info.
+
+Si algo falla o la comparación sale mal, se detiene y no queda nada para mandar."""
+import io
+import json
+import shutil
+import time
+from pathlib import Path
+
+import numpy as np
+from PIL import Image
+
+from .. import VERSION as VERSION_APP
+from . import epctx, sdk
+
+NOMBRE = "mi_edicion"
+OPS_NPU = {"Conv", "Relu", "Resize", "Concat", "Add", "GlobalAveragePool", "Constant"}
+LIMITE_MEDIA = 0.006   # diferencia media de la corrección (escala 0–1) entre ONNX y la simulación cuantizada
+LIMITE_P99 = 0.04      # el 99 % de los píxeles por debajo de esto
+N_CALIBRACION = 32
+PASOS = ["exportar", "cuantizar", "compilar", "comparar", "empaquetar"]
+
+
+class Paro(RuntimeError):
+    """La conversión se detuvo a propósito (el texto dice por qué)."""
+
+
+def _entradas(carpeta_proyecto, solo_reservados=False, n=N_CALIBRACION):
+    base = Path(carpeta_proyecto) / "preparados"
+    indice = json.loads((base / "indice.json").read_text(encoding="utf-8"))
+    pares = [e for e in indice["pares"] if e["estado"] != "apartado"]
+    if solo_reservados:
+        pares = [e for e in pares if e.get("reservado")] or pares[:1]
+    sel = pares if len(pares) <= n else [pares[int(i)] for i in np.linspace(0, len(pares) - 1, n)]
+    out = []
+    for e in sel:
+        a = np.asarray(Image.open(base / f"{e['clave']}_a.png"), np.float32) / 255
+        m = np.asarray(Image.open(base / f"{e['clave']}_m.png"), np.float32)[..., None] / 255
+        out.append(np.concatenate([a, m], 2).transpose(2, 0, 1)[None].copy())
+    return out, indice["lado"]
+
+
+def exportar(ruta_pt, destino, lado):
+    import onnx
+    import onnxruntime as ort
+    import torch
+
+    from .. import modelo as M
+    net, datos = M.cargar(ruta_pt, "cpu")
+    x = torch.rand(1, 4, lado, lado)
+    torch.onnx.export(net, x, str(destino), opset_version=17, input_names=["entrada"], output_names=["salida"],
+                      do_constant_folding=True, dynamo=False)
+    m = onnx.load(str(destino))
+    onnx.checker.check_model(m)
+    ops = {n.op_type for n in m.graph.node}
+    raras = ops - OPS_NPU
+    if raras:
+        raise Paro(f"el modelo usa operaciones que la NPU no hace bien: {', '.join(sorted(raras))}")
+    s = ort.InferenceSession(str(destino), providers=["CPUExecutionProvider"])
+    with torch.no_grad():
+        ref = net(x).numpy()
+    dif = float(np.abs(s.run(None, {"entrada": x.numpy()})[0] - ref).max())
+    if dif > 1e-3:
+        raise Paro(f"el ONNX no da lo mismo que el modelo de PyTorch (diferencia {dif:.4f})")
+    return {"ops": sorted(ops), "dif_pytorch": dif, "vuelta": datos.get("vuelta"), "parecido": datos.get("parecido"),
+            "parametros": M.parametros(net)}
+
+
+def simular_cuantizado(onnx_path, sim_path, calib):
+    """W8A16 por canal como en el teléfono, simulado en la PC con ONNX Runtime (formato QDQ)."""
+    from onnxruntime.quantization import CalibrationDataReader, QuantFormat, QuantType, quantize_static
+
+    class Lector(CalibrationDataReader):
+        def __init__(self):
+            self.it = iter(calib)
+
+        def get_next(self):
+            x = next(self.it, None)
+            return None if x is None else {"entrada": x}
+
+    quantize_static(str(onnx_path), str(sim_path), Lector(), quant_format=QuantFormat.QDQ,
+                    activation_type=QuantType.QUInt16, weight_type=QuantType.QInt8, per_channel=True,
+                    extra_options={"UseQDQContribOps": True, "ActivationSymmetric": False})
+
+
+def comparar(onnx_path, sim_path, muestras, carpeta_imgs):
+    """Corre el ONNX original y el cuantizado simulado; devuelve números y deja 3 imágenes para la ventana."""
+    import onnxruntime as ort
+    a = ort.InferenceSession(str(onnx_path), providers=["CPUExecutionProvider"])
+    b = ort.InferenceSession(str(sim_path), providers=["CPUExecutionProvider"])
+    difs, imgs = [], None
+    for x in muestras[:4]:
+        ya = a.run(None, {"entrada": x})[0]
+        yb = b.run(None, {"entrada": x})[0]
+        msk = x[:, 3:4] > 0.5
+        d = np.abs(ya - yb)[np.broadcast_to(msk, ya.shape)]
+        difs.append(d)
+        if imgs is None:
+            foto = x[0, :3]
+            ra = np.clip(foto + ya[0], 0, 1)
+            rb = np.clip(foto + yb[0], 0, 1)
+            dd = np.clip(np.abs(ra - rb) * 10, 0, 1)
+            imgs = [ra, rb, dd]
+    todo = np.concatenate(difs)
+    res = {"media": float(todo.mean()), "p99": float(np.percentile(todo, 99)), "maxima": float(todo.max()),
+           "limite_media": LIMITE_MEDIA, "limite_p99": LIMITE_P99}
+    res["ok"] = res["media"] <= LIMITE_MEDIA and res["p99"] <= LIMITE_P99
+    carpeta_imgs.mkdir(parents=True, exist_ok=True)
+    for nombre, arr in zip(("onnx", "npu", "diferencia"), imgs):
+        Image.fromarray((arr.transpose(1, 2, 0) * 255 + 0.5).astype(np.uint8)).save(carpeta_imgs / f"{nombre}.png")
+    return res
+
+
+def _htp_config(carpeta, opt):
+    cfg = carpeta / f"htp_config_{NOMBRE}.json"
+    cfg.write_text(json.dumps({
+        "graphs": [{"graph_names": [NOMBRE], "O": opt, "vtcm_mb": 0}],
+        "devices": [{"dsp_arch": sdk.DSP_ARCH, "cores": [{"core_id": 0, "perf_profile": "burst",
+                                                          "rpc_control_latency": 100}]}]}, indent=1))
+    ext = carpeta / f"htp_ext_{NOMBRE}.json"
+    lib = sdk.raiz() / "lib" / "x86_64-linux-clang"
+    ext.write_text(json.dumps({"backend_extensions": {"shared_library_path": str(lib / "libQnnHtpNetRunExtensions.so"),
+                                                      "config_file_path": str(cfg)}}))
+    return ext
+
+
+def compilar(onnx_path, lista, trabajo, avisar):
+    r = sdk.raiz()
+    binarios, lib, env = r / "bin" / "x86_64-linux-clang", r / "lib" / "x86_64-linux-clang", sdk.entorno()
+    py = str(sdk.PY_SDK)
+    f_dlc, q_dlc = trabajo / f"{NOMBRE}_f.dlc", trabajo / f"{NOMBRE}.dlc"
+    sdk._correr([py, binarios / "qairt-converter", "--input_network", onnx_path, "--output_path", f_dlc], avisar,
+                env=env, cwd=trabajo)
+    sdk._correr([py, binarios / "qairt-quantizer", "--input_dlc", f_dlc, "--input_list", lista, "--output_dlc", q_dlc,
+                 "--act_bitwidth", "16", "--weights_bitwidth", "8", "--bias_bitwidth", "32",
+                 "--use_per_channel_quantization"], avisar, env=env, cwd=trabajo)
+    salida = trabajo / "out"
+    salida.mkdir(exist_ok=True)
+    for opt in (3, 2):
+        try:
+            sdk._correr([binarios / "qnn-context-binary-generator", "--backend", lib / "libQnnHtp.so",
+                         "--model", lib / "libQnnModelDlc.so", "--dlc_path", q_dlc, "--binary_file", NOMBRE,
+                         "--output_dir", salida, "--config_file", _htp_config(trabajo, opt)], avisar, env=env,
+                        cwd=trabajo)
+            break
+        except RuntimeError:
+            if opt == 2:
+                raise
+            avisar("reintento la compilación con optimización 2")
+    ctx_json = trabajo / f"ctx_{NOMBRE}.json"
+    sdk._correr([binarios / "qnn-context-binary-utility", "--context_binary", salida / f"{NOMBRE}.bin",
+                 "--json_file", ctx_json], avisar, env=env, cwd=trabajo)
+    return salida / f"{NOMBRE}.bin", ctx_json
+
+
+def convertir(carpeta_proyecto, avisar, paso=lambda clave, estado, texto="": None, sin_sdk_ok=False):
+    """Corre todo. `paso(clave, 'trabajo'|'ok'|'error'|'omitido', texto)` informa a la ventana.
+    Devuelve la carpeta con los 3 archivos (o None si sin_sdk_ok y no hay SDK: solo pruebas)."""
+    carpeta = Path(carpeta_proyecto)
+    pt = carpeta / "modelo" / "mejor.pt"
+    if not pt.exists():
+        raise Paro("todavía no hay un modelo entrenado (paso 3)")
+    trabajo = carpeta / "npu" / "trabajo"
+    shutil.rmtree(trabajo, ignore_errors=True)
+    trabajo.mkdir(parents=True)
+    t0 = time.time()
+
+    paso("exportar", "trabajo")
+    calib, lado = _entradas(carpeta)
+    onnx_path = trabajo / f"{NOMBRE}.onnx"
+    exp = exportar(pt, onnx_path, lado)
+    paso("exportar", "ok", f"opset 17 · entrada fija 1×4×{lado}×{lado} · {exp['parametros']:,} parámetros".replace(",", " "))
+
+    paso("cuantizar", "trabajo")
+    cdir = trabajo / "calibracion"
+    cdir.mkdir()
+    lineas = []
+    for i, x in enumerate(calib):
+        f = cdir / f"{i:02d}.raw"
+        x.astype(np.float32).tofile(f)
+        lineas.append(f"entrada:={f}")
+    lista = cdir / "lista.txt"
+    lista.write_text("\n".join(lineas) + "\n")
+    sim = trabajo / f"{NOMBRE}_simulado.onnx"
+    simular_cuantizado(onnx_path, sim, calib)
+    paso("cuantizar", "ok", f"{len(calib)} fotos tuyas · activaciones 16 bits, pesos 8 por canal")
+
+    paso("comparar", "trabajo")
+    muestras, _ = _entradas(carpeta, solo_reservados=True, n=4)
+    comp = comparar(onnx_path, sim, muestras, carpeta / "npu" / "comparacion")
+    texto = f"diferencia media {comp['media']:.4f} (límite {LIMITE_MEDIA}) · 99 % bajo {comp['p99']:.4f} " \
+            f"(límite {LIMITE_P99})"
+    if not comp["ok"]:
+        paso("comparar", "error", texto)
+        raise Paro("la versión cuantizada se aleja demasiado del original: " + texto)
+    paso("comparar", "ok", texto)
+
+    if not sdk.estado()["listo"]:
+        if sin_sdk_ok:
+            paso("compilar", "omitido", "SDK no instalado")
+            paso("empaquetar", "omitido", "")
+            return None
+        raise Paro("falta instalar el SDK de Qualcomm (botón «Instalar SDK»)")
+    paso("compilar", "trabajo")
+    binario, ctx_json = compilar(onnx_path, lista, trabajo, avisar)
+    paso("compilar", "ok", f"QAIRT {sdk.VERSION} · {sdk.DSP_ARCH} · SoC {sdk.SOC_ID} · {binario.stat().st_size / 1e6:.1f} MB")
+
+    paso("empaquetar", "trabajo")
+    destino = carpeta / "npu" / NOMBRE
+    shutil.rmtree(destino, ignore_errors=True)
+    destino.mkdir(parents=True)
+    shutil.copy2(binario, destino / f"{NOMBRE}.bin")
+    macs = exp["parametros"] * lado * lado / 16  # estimación gruesa, solo para la nota de abajo
+    info = {"version": time.strftime("%Y%m%d-%H%M%S"), "entrenador": VERSION_APP, "proyecto": carpeta.name,
+            "vuelta": exp["vuelta"], "parecido": exp["parecido"], "lado": lado,
+            "entrada": [1, 4, lado, lado], "salida": [1, 3, lado, lado],
+            "uso": "entrada = foto reducida y rellenada a cuadrado (repitiendo la orilla) + máscara (1 foto, 0 relleno); "
+                   "salida = corrección: recortar la zona de la foto, agrandarla al tamaño original y sumarla",
+            "sdk": sdk.VERSION, "dsp_arch": sdk.DSP_ARCH, "soc_id": sdk.SOC_ID, "comparacion": comp,
+            "nota_npu": "modelo chico: medir en el teléfono si conviene CPU o NPU" if macs < 5e8 else ""}
+    epctx.crear(ctx_json, destino / f"{NOMBRE}_ctx.onnx", f"{NOMBRE}.bin", sdk.VERSION, extra=info)
+    archivos = [destino / f"{NOMBRE}.bin", destino / f"{NOMBRE}_ctx.onnx", destino / f"{NOMBRE}_ctx.onnx.json"]
+    faltan = [f.name for f in archivos if not f.exists()]
+    if faltan:
+        raise Paro("faltan archivos: " + ", ".join(faltan))
+    paso("empaquetar", "ok", f"{len(archivos)} archivos en {destino} · {time.time() - t0:.0f} s")
+    return destino
+
+
+def imagen_png(ruta):
+    with open(ruta, "rb") as f:
+        return io.BytesIO(f.read()).getvalue()
