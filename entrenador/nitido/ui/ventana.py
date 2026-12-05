@@ -267,7 +267,7 @@ class Ventana(QMainWindow):
         lado = QComboBox()
         for x in (512, 768, 1024):
             lado.addItem(f"{x}×{x}", x)
-        lado.setCurrentIndex(max(0, [512, 768, 1024].index(int(en.get("lado", 1024))) if int(en.get("lado", 1024))
+        lado.setCurrentIndex(max(0, [512, 768, 1024].index(int(en.get("lado", 768))) if int(en.get("lado", 768))
                                  in (512, 768, 1024) else 2))
         vueltas, lote, base = QSpinBox(), QSpinBox(), QComboBox()
         vueltas.setRange(5, 500)
@@ -292,7 +292,7 @@ class Ventana(QMainWindow):
         f.addRow(bb)
         if d.exec() != QDialog.Accepted:
             return
-        cambio_lado = lado.currentData() != int(en.get("lado", 1024))
+        cambio_lado = lado.currentData() != int(en.get("lado", 768))
         self.p.entreno = {"lado": lado.currentData(), "vueltas": vueltas.value(), "lote": lote.value(),
                           "base": base.currentData()}
         self._guardar()

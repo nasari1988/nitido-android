@@ -191,7 +191,7 @@ class Paso1(QWidget):
         self.b_sig.setEnabled(False)
         if self.pares:
             self.tira.setCurrentRow(0)
-            self.trabajo = Preparador(p.ruta, self.pares, int(p.entreno.get("lado", 1024)))
+            self.trabajo = Preparador(p.ruta, self.pares, int(p.entreno.get("lado", 768)))
             self.trabajo.avance.connect(self._avance)
             self.trabajo.listo.connect(self._listo)
             self.trabajo.fallo.connect(self._fallo)

@@ -170,10 +170,43 @@ class Paso3(QWidget):
         self.p = p
         self._cargar_historial()
         self._botones()
+        self.mostrar_estimado()
 
     def poner_indice(self, idx):
-        self.indice_listo = bool(idx) and any(e["estado"] != "apartado" for e in idx.get("pares", []))
+        buenos = [e for e in (idx or {}).get("pares", []) if e["estado"] != "apartado"]
+        self.indice_listo = bool(buenos)
+        self.n_entreno = sum(1 for e in buenos if not e.get("reservado")) or len(buenos)
         self._botones()
+        self.mostrar_estimado()
+
+    def estimado_s(self):
+        """Segundos estimados para todo el entrenamiento, con lo que midió la autoprueba en tu tarjeta."""
+        if not getattr(self, "n_entreno", 0) or not self.p:
+            return None
+        cfg = rutas.leer_config()
+        med = cfg.get("rendimiento") or {}
+        if cfg.get("usar_cpu") or not med:
+            return None
+        lado = int(self.p.entreno.get("lado", 768))
+        if str(lado) in med:
+            s = med[str(lado)]["s_ejemplo"]
+        else:  # escala por área desde la medida más cercana
+            cerca = min(med, key=lambda k: abs(int(k) - lado))
+            s = med[cerca]["s_ejemplo"] * (lado / int(cerca)) ** 2
+        vueltas = int(self.p.entreno.get("vueltas", 80))
+        return self.n_entreno * vueltas * s * 1.15  # +15 %: medir parecido y guardar cada vuelta
+
+    def mostrar_estimado(self):
+        if self.estado != "parado":
+            return
+        t = self.estimado_s()
+        if t is None:
+            self.t_eta.setText("Tiempo estimado: corre la autoprueba para medir tu tarjeta"
+                               if getattr(self, "n_entreno", 0) else "")
+        else:
+            lado = self.p.entreno.get("lado", 768)
+            self.t_eta.setText(f"Tiempo estimado: ≈ {_tiempo(t)} ({self.n_entreno} pares × "
+                               f"{self.p.entreno.get('vueltas', 80)} vueltas a {lado}×{lado})")
 
     def _cargar_historial(self):
         hist = []
@@ -320,7 +353,9 @@ class Paso3(QWidget):
         self.reloj.stop()
         self.proc.join(5)
         self.proc = None
+        texto = self.t_eta.text()
         self._poner_estado("parado")
+        self.t_eta.setText(texto)
         self.modelo_nuevo.emit()
 
 

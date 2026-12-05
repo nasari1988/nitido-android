@@ -32,7 +32,7 @@ una foto nueva, la conversión, el envío por Wi-Fi y cuánto aguanta tu tarjeta
 1. **Cargar pares**: empareja por nombre, alinea solo (movimiento, giro leve, tamaño, recorte de la
    edición), rellena a cuadrado repitiendo la orilla y reduce sin deformar. Lo que no se puede alinear
    se aparta; nada se borra.
-2. **Aumentos**: espejo y giros de 90° (8 variantes por par). Nunca recortes ni cambios de color.
+2. **Aumentos**: espejo y giros de 90° (8 variantes por par; cada vuelta usa una al azar). Nunca recortes ni cambios de color. Tamaño de trabajo inicial: 768×768.
 3. **Entrenar**: U-Net chica (solo operaciones que la NPU hace bien) en un proceso aparte; el lote baja
    solo si se llena la memoria; pausar guarda y se puede reanudar después; se guarda la mejor vuelta.
    «Parecido» = cuánto de tu edición reproduce en pares que no vio (0 % nada, 100 % igual a ti).

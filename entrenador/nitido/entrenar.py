@@ -16,7 +16,7 @@ from pathlib import Path
 import numpy as np
 from PIL import Image
 
-AJUSTES_BASE = {"lado": 1024, "vueltas": 80, "lote": 4, "base": 24, "lr": 1e-3, "espejo": True, "giros": True,
+AJUSTES_BASE = {"lado": 768, "vueltas": 80, "lote": 4, "base": 24, "lr": 5e-4, "recorte": 0.5, "espejo": True, "giros": True,
                 "usar_cpu": False, "semilla": 7}
 
 
@@ -32,12 +32,13 @@ class _Pares:
         self.variantes = (2 if (espejo and aumentar) else 1) * (4 if (giros and aumentar) else 1)
 
     def __len__(self):
-        # cada vuelta ve cada par en todas sus variantes (pares × variantes = ejemplos por vuelta)
-        return len(self.entradas) * self.variantes
+        # cada vuelta ve cada par UNA vez, con una de sus variantes al azar: a lo largo de las vueltas
+        # salen todas, y cada vuelta es 8 veces más rápida que recorrerlas todas
+        return len(self.entradas)
 
     def __getitem__(self, i):
         import torch
-        i, var = divmod(i, self.variantes)
+        var = random.randrange(self.variantes)
         c = self.entradas[i]["clave"]
         a = _cargar_png(self.carpeta / f"{c}_a.png")
         d = _cargar_png(self.carpeta / f"{c}_d.png")
@@ -132,9 +133,15 @@ def _entrenar(carpeta, aj, salida, ordenes, reanudar):
     ds_prueba = _Pares(carpeta / "preparados", prueba, False, False, False)
     forzar_oom = os.environ.get("NITIDO_FORZAR_OOM") == "1"
 
+    cargadores = {}
+
     def cargador(n):
-        return DataLoader(ds, batch_size=min(n, len(ds)), shuffle=True, drop_last=False,
-                          num_workers=min(2, os.cpu_count() or 1), persistent_workers=False, pin_memory=cuda)
+        # se crea una vez por tamaño de lote y se reusa: abrir los procesos lectores cada vuelta costaba ~2 s
+        if n not in cargadores:
+            trabajadores = min(2, os.cpu_count() or 1)
+            cargadores[n] = DataLoader(ds, batch_size=min(n, len(ds)), shuffle=True, drop_last=False,
+                                       num_workers=trabajadores, persistent_workers=trabajadores > 0, pin_memory=cuda)
+        return cargadores[n]
 
     def guardar_ultima(v):
         M.guardar(ultima, net, {"opt": opt.state_dict(), "escala": escala.state_dict(), "vuelta": v,
@@ -191,6 +198,9 @@ def _entrenar(carpeta, aj, salida, ordenes, reanudar):
                     perdida = err.abs().sum() / n + 10 * (err ** 2).sum() / n
                 opt.zero_grad(set_to_none=True)
                 escala.scale(perdida).backward()
+                # recortar el tamaño de cada ajuste evita que el modelo «se apague» de golpe a mitad del entrenamiento
+                escala.unscale_(opt)
+                torch.nn.utils.clip_grad_norm_(net.parameters(), aj["recorte"])
                 escala.step(opt)
                 escala.update()
                 hechos = (v - vuelta0) * n_batches + b + 1

@@ -97,7 +97,7 @@ class Paso2(QWidget):
     def set_proyecto(self, p, indice=None, primera=None):
         self.p = p
         self.indice = indice
-        self.lado = int(p.entreno.get("lado", 1024))
+        self.lado = int(p.entreno.get("lado", 768))
         self.tam.setText(f"Tamaño de trabajo: {self.lado}×{self.lado} (Entrenamiento › Ajustes avanzados)")
         self.pie_red.setText(f"3 · Reducida a {self.lado}×{self.lado}, sin deformar")
         for cb, k in ((self.c_espejo, "espejo"), (self.c_giros, "giros")):
@@ -155,5 +155,5 @@ class Paso2(QWidget):
         reserva = sum(1 for e in buenos if e.get("reservado"))
         entrenan = len(buenos) - reserva
         self.r1.setText(f"Cada foto: relleno a cuadrado → <b>{self.lado}×{self.lado}</b>")
-        self.r2.setText(f"Por vuelta: {entrenan} pares × {var} variantes = <b>{entrenan * var} ejemplos</b>")
+        self.r2.setText(f"Por vuelta: <b>{entrenan} pares</b>, cada uno con una de sus {var} variantes al azar")
         self.r3.setText(f"Reservados para medir parecido: <b>{reserva} pares</b>")

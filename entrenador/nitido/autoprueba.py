@@ -40,7 +40,7 @@ class Prueba:
         return estado
 
 
-def correr(avisar=lambda tipo, datos: None, con_sdk=True, vueltas=12):
+def correr(avisar=lambda tipo, datos: None, con_sdk=True, vueltas=120):
     """Corre todas las pruebas. Devuelve (resultados, ruta del reporte .txt)."""
     pr = Prueba(avisar)
     tmp = Path(tempfile.mkdtemp(prefix="nitido-autoprueba-"))
@@ -163,7 +163,7 @@ def correr(avisar=lambda tipo, datos: None, con_sdk=True, vueltas=12):
                                     (len(hist) == vueltas, f"hizo {len(hist)} de {vueltas} vueltas")) if not c]
         txt = f"{'procesador' if usar_cpu else 'tarjeta'} · {len(hist)} vueltas · parecido: " + \
               " → ".join(f"{v:.0f} %" for v in hist[:: max(1, len(hist) // 6)]) + f" · mejor {mejor:.1f} % · " \
-              f"{datos['seg_vuelta']:.1f} s por vuelta (256×256)"
+              f"{datos['seg_vuelta']:.1f} s por vuelta (10 pares, 256×256)"
         if problemas:
             return "falla", txt + " · " + ", ".join(problemas)
         return ("ok" if mejor >= 30 else "aviso"), txt + ("" if mejor >= 30 else " · aprendió poco")
@@ -244,7 +244,7 @@ def correr(avisar=lambda tipo, datos: None, con_sdk=True, vueltas=12):
             return "omitido", "sin tarjeta"
         net = M.MiEdicion(24).cuda()
         opt = torch.optim.Adam(net.parameters())
-        res = []
+        res, medidas = [], {}
         for lado in (512, 768, 1024):
             for lote in (4, 2, 1):
                 torch.cuda.empty_cache()
@@ -262,12 +262,16 @@ def correr(avisar=lambda tipo, datos: None, con_sdk=True, vueltas=12):
                     s = (time.time() - t0) / 3 / lote
                     res.append(f"{lado}: lote {lote} cabe ({torch.cuda.max_memory_allocated() / 1e9:.1f} GB, "
                                f"{s:.2f} s por ejemplo)")
+                    medidas[str(lado)] = {"lote": lote, "s_ejemplo": round(s, 3)}
                     break
                 except torch.cuda.OutOfMemoryError:
                     del x
                     continue
             else:
                 res.append(f"{lado}: no cabe ni con lote 1")
+        cfg = rutas.leer_config()
+        cfg["rendimiento"] = medidas  # para estimar cuánto tarda un entrenamiento antes de iniciarlo
+        rutas.guardar_config(cfg)
         return "ok", " · ".join(res)
     pr.paso("Rendimiento de la tarjeta (512, 768, 1024)", rendimiento)
 
