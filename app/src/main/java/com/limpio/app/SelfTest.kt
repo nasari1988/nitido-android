@@ -294,7 +294,8 @@ class SelfTestViewModel(app: Application) : AndroidViewModel(app) {
         test("Reproductor de video") {
             val v = MediaQueries.category(ctx, BrowseCategory.VIDEOS).firstOrNull()
             if (v == null) TestStatus.SKIP to "No hay videos en el teléfono" else withContext(Dispatchers.Main) {
-                val p = ExoPlayer.Builder(ctx).build()
+                // Con el mismo armado que usa el reproductor (decodificador nuevo por video).
+                val p = ExoPlayer.Builder(ctx, FreshVideoRenderersFactory(ctx)).build()
                 try {
                     p.volume = 0f
                     p.setMediaItem(videoItem(v.path))

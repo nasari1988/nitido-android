@@ -157,7 +157,14 @@ fun VideoPlayerScreen(req: VideoRequest, onClose: () -> Unit) {
     val ctx = LocalContext.current
     val activity = remember { ctx.findActivity() }
     val view = LocalView.current
-    val player = remember { ExoPlayer.Builder(ctx).setSeekBackIncrementMs(10_000).setSeekForwardIncrementMs(10_000).build() }
+    val player = remember {
+        ExoPlayer.Builder(ctx, FreshVideoRenderersFactory(ctx))
+            .setSeekBackIncrementMs(10_000).setSeekForwardIncrementMs(10_000).build()
+    }
+    // Vigilante: si tras pasar al siguiente no aparece imagen pero el audio avanza, se reinicia la imagen.
+    var frameShownAt by remember { mutableStateOf(0L) }
+    var itemStartedAt by remember { mutableStateOf(0L) }
+    var recoveredFor by remember { mutableStateOf<String?>(null) }
     // La cola es editable: origen Carpeta/Lista, aleatorio y repetir.
     var baseList by remember { mutableStateOf(req.paths) }
     var list by remember { mutableStateOf(req.paths) }
@@ -273,7 +280,10 @@ fun VideoPlayerScreen(req: VideoRequest, onClose: () -> Unit) {
             override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
                 if (!playWhenReady && reason == Player.PLAY_WHEN_READY_CHANGE_REASON_END_OF_MEDIA_ITEM) onItemEnd.value()
             }
+            override fun onRenderedFirstFrame() { frameShownAt = System.currentTimeMillis() }
             override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
+                itemStartedAt = System.currentTimeMillis()
+                frameShownAt = 0L
                 // El índice de la pantalla sigue al reproductor (siguiente automático, gestos, etc.).
                 val i = player.currentMediaItemIndex
                 if (i in list.indices && i != index) {
@@ -329,6 +339,24 @@ fun VideoPlayerScreen(req: VideoRequest, onClose: () -> Unit) {
     }
     LaunchedEffect(controls, playing, position / 3000) {
         if (controls && playing && !locked) { delay(3500); controls = false }
+    }
+    LaunchedEffect(Unit) {
+        while (true) {
+            delay(500)
+            val now = System.currentTimeMillis()
+            val cur = list.getOrNull(player.currentMediaItemIndex)
+            val hasVideo = player.currentTracks.containsType(C.TRACK_TYPE_VIDEO)
+            if (cur != null && hasVideo && player.isPlaying && itemStartedAt > 0 && frameShownAt < itemStartedAt &&
+                now - itemStartedAt > 2500 && recoveredFor != cur
+            ) {
+                recoveredFor = cur
+                val pos = player.currentPosition
+                player.stop()
+                player.prepare()
+                player.seekTo(pos)
+                player.play()
+            }
+        }
     }
     LaunchedEffect(countdown) {
         val c = countdown ?: return@LaunchedEffect
