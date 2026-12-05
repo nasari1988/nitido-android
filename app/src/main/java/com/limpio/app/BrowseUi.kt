@@ -428,7 +428,7 @@ private fun ListScreen(vm: BrowseViewModel, snackbar: SnackbarHostState, onMoveT
 
     val title = when (s) {
         is Screen.Folder -> if (s.path == vm.root) "Almacenamiento interno" else File(s.path).name
-        is Screen.Cat -> s.cat.label
+        is Screen.Cat -> s.folder?.let { File(it).name } ?: s.cat.label
         Screen.Search -> "Buscar"
         Screen.Home, Screen.Music -> ""
     }
@@ -574,7 +574,11 @@ private fun ListScreen(vm: BrowseViewModel, snackbar: SnackbarHostState, onMoveT
             if (s is Screen.Folder) Breadcrumbs(vm, s.path)
             if (s == Screen.Search) SearchFilters(vm)
             if (vm.sizing) LinearProgressIndicator(Modifier.fillMaxWidth())
-            if (!selecting) AudioSummaryCard(vm)
+            if (s is Screen.Cat && !selecting) {
+                if (vm.canGroup(s)) CategoryModeTabs(vm)
+                CategoryFolderBar(vm, s)
+            }
+            if (!selecting && !vm.showingGroups) AudioSummaryCard(vm)
             Box(Modifier.fillMaxSize()) {
                 when {
                     vm.loading && vm.entries.isEmpty() ->
@@ -597,6 +601,7 @@ private fun ListScreen(vm: BrowseViewModel, snackbar: SnackbarHostState, onMoveT
                         textAlign = TextAlign.Center,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
+                    vm.showingGroups -> FolderGroupList(vm)
                     vm.isGrid -> LazyVerticalGrid(
                         columns = GridCells.Adaptive(108.dp),
                         contentPadding = PaddingValues(10.dp),

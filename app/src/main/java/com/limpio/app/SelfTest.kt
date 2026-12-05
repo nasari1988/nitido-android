@@ -91,7 +91,7 @@ class SelfTestViewModel(app: Application) : AndroidViewModel(app) {
 
     private val ctx: Context get() = getApplication()
     private val sandbox = File(Protection.rootPath, "Download/ArchivosAutoprueba")
-    val total = 32
+    val total = 33
 
     fun run() {
         if (running) return
@@ -354,6 +354,19 @@ class SelfTestViewModel(app: Application) : AndroidViewModel(app) {
                 items.size == 1000 && subs == 1 && ms < 3000,
                 "1000 videos listos en $ms ms, subtítulo encontrado",
                 "Tardó $ms ms; subtítulos encontrados: $subs"
+            )
+        }
+
+        test("Ver por carpeta") {
+            val all = MediaQueries.category(ctx, BrowseCategory.VIDEOS) + MediaQueries.category(ctx, BrowseCategory.IMAGES)
+            if (all.isEmpty()) return@test TestStatus.SKIP to "No hay videos ni imágenes"
+            val t0 = System.currentTimeMillis()
+            val g = FolderGrouping.group(all, GroupSort.COUNT)
+            val ms = System.currentTimeMillis() - t0
+            check(
+                g.sumOf { it.count } == all.size && g.all { it.samples.size in 1..4 },
+                "${all.size} archivos en ${g.size} carpetas ($ms ms) · la mayor: ${g.first().name} (${g.first().count})",
+                "Las cuentas por carpeta no cuadran"
             )
         }
 

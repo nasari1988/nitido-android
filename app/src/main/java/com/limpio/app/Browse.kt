@@ -72,9 +72,31 @@ val SEARCH_KINDS = listOf(
 sealed interface Screen {
     data object Home : Screen
     data class Folder(val path: String) : Screen
-    data class Cat(val cat: BrowseCategory) : Screen
+    /** [folder] = solo los de esa carpeta (vista "Por carpeta"). */
+    data class Cat(val cat: BrowseCategory, val folder: String? = null) : Screen
     data object Search : Screen
     data object Music : Screen
+}
+
+/** Una carpeta dentro de una categoría: cuántos hay, cuánto pesan y algunas miniaturas. */
+data class FolderGroup(val path: String, val name: String, val count: Int, val size: Long, val samples: List<String>)
+
+enum class GroupSort(val label: String) { COUNT("Más archivos"), SIZE("Más pesadas"), NAME("Nombre") }
+
+object FolderGrouping {
+    fun group(entries: List<Entry>, sort: GroupSort): List<FolderGroup> =
+        entries.groupBy { it.path.substringBeforeLast('/') }.map { (dir, es) ->
+            FolderGroup(
+                dir, dir.substringAfterLast('/'), es.size, es.sumOf { it.size },
+                es.sortedByDescending { it.modified }.take(4).map { it.path }
+            )
+        }.let { g ->
+            when (sort) {
+                GroupSort.COUNT -> g.sortedWith(compareByDescending<FolderGroup> { it.count }.thenBy { it.name.lowercase() })
+                GroupSort.SIZE -> g.sortedByDescending { it.size }
+                GroupSort.NAME -> g.sortedBy { it.name.lowercase() }
+            }
+        }
 }
 
 data class Volume(val label: String, val path: String, val total: Long, val free: Long, val primary: Boolean)
@@ -287,6 +309,36 @@ class BrowseViewModel(app: Application) : AndroidViewModel(app) {
 
     fun openFolder(path: String) = navigate(Screen.Folder(path))
 
+    // ---------- Ver todos o por carpeta ----------
+    /** Categorías que se ven agrupadas por carpeta (se recuerda). */
+    var byFolder by mutableStateOf(prefs.getStringSet("porCarpeta", emptySet())!!.toSet())
+        private set
+    var groupSort by mutableStateOf(GroupSort.entries.firstOrNull { it.name == prefs.getString("ordenCarpetas", null) } ?: GroupSort.COUNT)
+        private set
+
+    fun canGroup(s: Screen) = s is Screen.Cat && s.folder == null && s.cat != BrowseCategory.RECENT
+    val showingGroups: Boolean get() = (screen as? Screen.Cat)?.let { canGroup(it) && it.cat.name in byFolder } == true
+
+    fun setGrouped(on: Boolean) {
+        val c = (screen as? Screen.Cat)?.cat ?: return
+        byFolder = if (on) byFolder + c.name else byFolder - c.name
+        prefs.edit().putStringSet("porCarpeta", byFolder).apply()
+        selection = emptySet()
+        audioFilter = null
+    }
+
+    fun sortGroups(s: GroupSort) {
+        groupSort = s
+        prefs.edit().putString("ordenCarpetas", s.name).apply()
+    }
+
+    fun folderGroups(): List<FolderGroup> = FolderGrouping.group(entries, groupSort)
+
+    fun openCategoryFolder(dir: String) {
+        val c = (screen as? Screen.Cat)?.cat ?: return
+        navigate(Screen.Cat(c, dir))
+    }
+
     fun openCategory(c: BrowseCategory) = when (c) {
         BrowseCategory.DOWNLOADS -> openFolder("$root/Download")
         BrowseCategory.AUDIO -> navigate(Screen.Music)
@@ -346,7 +398,9 @@ class BrowseViewModel(app: Application) : AndroidViewModel(app) {
             val list = withContext(Dispatchers.IO) {
                 when (s) {
                     is Screen.Folder -> File(s.path).listFiles().orEmpty().mapNotNull { entryOf(it) }
-                    is Screen.Cat -> MediaQueries.category(ctx, s.cat)
+                    is Screen.Cat -> MediaQueries.category(ctx, s.cat).let { all ->
+                        if (s.folder == null) all else all.filter { it.path.substringBeforeLast('/') == s.folder }
+                    }
                     Screen.Search -> searchResults()
                     Screen.Home, Screen.Music -> emptyList()
                 }.filter { showHidden || !it.hidden }
@@ -447,7 +501,7 @@ class BrowseViewModel(app: Application) : AndroidViewModel(app) {
                 val vids = shownEntries().filter { it.kind == FileKind.VIDEO }.map { it.path }
                 val label = when (val s = screen) {
                     is Screen.Folder -> "Carpeta: " + File(s.path).name
-                    is Screen.Cat -> s.cat.label
+                    is Screen.Cat -> s.folder?.let { "Carpeta: " + File(it).name } ?: s.cat.label
                     else -> null
                 }
                 Playback.playVideo(vids, vids.indexOf(e.path).coerceAtLeast(0), label)
