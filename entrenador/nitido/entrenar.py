@@ -385,6 +385,11 @@ def _entrenar(carpeta, aj, salida, ordenes, reanudar):
                         perdida = perdida + peso_mse * (err ** 2).sum() / n
                     if aj["silueta"]:
                         perdida = perdida + aj["silueta"] * perdida_silueta(pred, objetivo, x[:, :3], m)
+                    # el relleno (lo que se agregó para hacer la foto cuadrada) no se toca: ahí la corrección
+                    # debe ser cero. Así no inventa cosas en el relleno que luego se cuelen a la orilla de la foto
+                    fuera = 1 - m
+                    if float(fuera.sum()) > 0:
+                        perdida = perdida + ((pred - x[:, :3]).abs() * fuera).sum() / (fuera.sum() * 3)
                     if con_juez:
                         # en el relleno, la foto falsa lleva lo mismo que la real: el juez solo juzga la foto
                         falsa = pred * m + objetivo * (1 - m)
@@ -478,7 +483,12 @@ def _entrenar(carpeta, aj, salida, ordenes, reanudar):
                     if p_i is not None and math.isfinite(p_i):
                         vals.append(p_i)
                     if con_ejemplo and ej is None:
-                        ej = (x[0, :3].float(), objetivo[0], pred[0])
+                        # solo la foto, sin el relleno (el relleno nunca llega a tu foto final)
+                        filas = torch.nonzero(t[0, 6].amax(1) > 0.5).flatten()
+                        cols = torch.nonzero(t[0, 6].amax(0) > 0.5).flatten()
+                        y0, y1 = (int(filas[0]), int(filas[-1]) + 1) if len(filas) else (0, t.shape[2])
+                        x0, x1 = (int(cols[0]), int(cols[-1]) + 1) if len(cols) else (0, t.shape[3])
+                        ej = tuple(z[:, y0:y1, x0:x1] for z in (x[0, :3].float(), objetivo[0], pred[0]))
             return (float(np.mean(vals)) if vals else 0.0), ej
 
         p, ejemplo = medir(ds_prueba, True)
