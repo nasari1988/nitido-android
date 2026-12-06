@@ -39,7 +39,7 @@ def _cargar_png(ruta):
     return np.asarray(Image.open(ruta))
 
 
-def aumento_leve(a, d, m):
+def aumento_leve(a, d, m, p=None):
     """Como en tu proyecto anterior, igual para el antes y el después: giro ±5°, escala ±5 %, desplazamiento
     ±3 % y brillo/contraste ±10 %. Lo que entra por las orillas al mover queda fuera de la máscara (no cuenta)."""
     import cv2
@@ -49,6 +49,8 @@ def aumento_leve(a, d, m):
     a = cv2.warpAffine(a, M, (w, h), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
     d = cv2.warpAffine(d, M, (w, h), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
     m = cv2.warpAffine(m, M, (w, h), flags=cv2.INTER_NEAREST, borderMode=cv2.BORDER_CONSTANT, borderValue=0)
+    if p is not None:
+        p = cv2.warpAffine(p, M, (w, h), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT, borderValue=0)
     brillo, contraste = random.uniform(-0.1, 0.1) * 255, random.uniform(0.9, 1.1)
     sat = random.uniform(0.95, 1.05)  # saturación ±5 %
     desenfoque = random.random() < 0.10  # 10 % de las veces, un desenfoque muy leve
@@ -64,7 +66,9 @@ def aumento_leve(a, d, m):
     a = cv2.resize(a[ar:ab, iz:de], (w, h), interpolation=cv2.INTER_LINEAR)
     d = cv2.resize(d[ar:ab, iz:de], (w, h), interpolation=cv2.INTER_LINEAR)
     m = cv2.resize(m[ar:ab, iz:de], (w, h), interpolation=cv2.INTER_NEAREST)
-    return tono(a), tono(d), m
+    if p is not None:
+        p = cv2.resize(p[ar:ab, iz:de], (w, h), interpolation=cv2.INTER_LINEAR)
+    return tono(a), tono(d), m, p
 
 
 class _Pares:
@@ -87,9 +91,16 @@ class _Pares:
         a = _cargar_png(self.carpeta / f"{c}_a.png")
         d = _cargar_png(self.carpeta / f"{c}_d.png")
         m = _cargar_png(self.carpeta / f"{c}_m.png")
+        ruta_p = self.carpeta / f"{c}_p.png"
+        p = _cargar_png(ruta_p) if ruta_p.exists() else None  # la persona del «antes» (MediaPipe)
         if self.leves:
-            a, d, m = aumento_leve(a, d, m)
-        t = torch.from_numpy(np.concatenate([a, d, m[..., None]], 2)).permute(2, 0, 1).float() / 255
+            a, d, m, p = aumento_leve(a, d, m, p)
+        sin_p = p is None
+        if sin_p:
+            p = np.zeros_like(m)
+        t = torch.from_numpy(np.concatenate([a, d, m[..., None], p[..., None]], 2)).permute(2, 0, 1).float() / 255
+        if sin_p:
+            t[7] = -1  # «no sé dónde está la persona»: se usa el método de fondo liso
         if self.variantes > 1:
             espejo, giro = divmod(var, 4) if self.giros and self.espejo else \
                 ((var, 0) if self.espejo else (0, var))
@@ -97,7 +108,7 @@ class _Pares:
                 t = torch.flip(t, [2])
             if giro:
                 t = torch.rot90(t, giro, [1, 2])
-        return t  # 7 canales: antes(3) después(3) máscara(1)
+        return t  # 8 canales: antes(3) después(3) máscara(1) persona(1, o −1 si no se sabe)
 
 
 def _png(t):
@@ -169,6 +180,10 @@ def _entrenar(carpeta, aj, salida, ordenes, reanudar):
         raise RuntimeError(f"los pares están preparados a {indice['lado']} y se pidió {aj['lado']}; vuelve al paso 1")
     buenos = [e for e in indice["pares"] if e["estado"] != "apartado"]
     con_figura = any(e.get("figura") for e in buenos)
+    con_persona = any(e.get("persona") for e in buenos)
+    log("detector de personas: " + ("MediaPipe (selfie_multiclass), encontró a la persona en "
+                                    f"{sum(1 for e in buenos if e.get('persona'))} de {len(buenos)} pares"
+                                    if indice.get("detector") == "mediapipe" else indice.get("detector", "fondo liso")))
     entreno = [e for e in buenos if not e.get("reservado")]
     prueba = [e for e in buenos if e.get("reservado")] or buenos[:1]
     if not entreno:
@@ -250,7 +265,7 @@ def _entrenar(carpeta, aj, salida, ordenes, reanudar):
         log("aumentos leves: giro ±5°, escala ±5 %, desplazamiento ±3 %, brillo ±10 % (iguales en antes y después)")
     if con_figura:
         log(f"recortado a la figura en {sum(1 for e in buenos if e.get('figura'))} de {len(buenos)} pares "
-            "(fondo liso, como el modo «figura» de tu proyecto anterior)")
+            "(como el modo «figura» de tu proyecto anterior)")
     if aj["limitar_silueta"]:
         # cuánto de tus cambios cae fuera de la silueta del «antes» (+ margen): eso no se podría aprender
         fuera_n, total_n, lisos = 0.0, 0.0, 0
@@ -258,13 +273,13 @@ def _entrenar(carpeta, aj, salida, ordenes, reanudar):
             for i in range(len(ds_vistos)):
                 t = ds_vistos[i][None]
                 ref, liso = M.fondo(t[:, :3])
-                lisos += int(liso.sum())
+                lisos += int(bool(liso.any()) or float(t[:, 7].min()) >= 0)
                 z = zona_cambio(t[:, :3], t[:, 3:6], aj["umbral_cambio"]) * t[:, 6:7]
-                fuera_n += float((z * (1 - M.limite_silueta(t[:, :3]))).sum())
+                fuera_n += float((z * (1 - M.limite_silueta(t[:, :3], t[:, 7:8]))).sum())
                 total_n += float(z.sum())
         pct = 100 * fuera_n / max(1.0, total_n)
         log(f"cambios delimitados a la silueta (margen {M.MARGEN_SILUETA * 100:.0f} %): el fondo no se toca · "
-            f"fondo liso en {lisos} de {len(ds_vistos)} pares de muestra · {pct:.1f} % de tus cambios cae fuera"
+            f"persona ubicada en {lisos} de {len(ds_vistos)} pares de muestra · {pct:.1f} % de tus cambios cae fuera"
             + (" — es mucho: avísame para agrandar el margen" if pct > 10 else ""))
     if aj["silueta"]:
         log("silueta: el contorno del cuerpo debe coincidir con tu «después» (en fotos con fondo liso)")
@@ -366,7 +381,7 @@ def _entrenar(carpeta, aj, salida, ordenes, reanudar):
                     return
                 t = t.to(disp, non_blocking=True)
                 x, objetivo = torch.cat([t[:, :3], t[:, 6:7]], 1), t[:, 3:6]
-                m = t[:, 6:7]
+                m, pers = t[:, 6:7], t[:, 7:8]
                 if forzar_oom and cuda:
                     forzar_oom = False
                     raise torch.cuda.OutOfMemoryError("prueba: memoria de video llena (simulada)")
@@ -378,7 +393,7 @@ def _entrenar(carpeta, aj, salida, ordenes, reanudar):
                     # L1 + MSE: el MSE saca al modelo de «no cambiar nada» mucho más rápido que L1 solo
                     corr = net(x).float()
                     if aj["limitar_silueta"]:
-                        corr = corr * M.limite_silueta(x[:, :3])
+                        corr = corr * M.limite_silueta(x[:, :3], pers)
                     pred = x[:, :3] + corr
                     if aj["peso_cambio"]:
                         w = (1 + aj["peso_cambio"] * zona_cambio(x[:, :3], objetivo, aj["umbral_cambio"])) * m
@@ -484,7 +499,7 @@ def _entrenar(carpeta, aj, salida, ordenes, reanudar):
                 for i in range(len(conjunto)):
                     t = conjunto[i][None].to(disp)
                     x, objetivo, m = torch.cat([t[:, :3], t[:, 6:7]], 1), t[:, 3:6], t[:, 6:7]
-                    lim = M.limite_silueta(x[:, :3].float()) if aj["limitar_silueta"] else None
+                    lim = M.limite_silueta(x[:, :3].float(), t[:, 7:8].float()) if aj["limitar_silueta"] else None
                     pred = M.aplicar_correccion(x[:, :3].float(), modelo_eval(x).float(), lim)
                     if aj["peso_cambio"]:
                         m = m * zona_cambio(x[:, :3], objetivo, aj["umbral_cambio"])
@@ -508,7 +523,8 @@ def _entrenar(carpeta, aj, salida, ordenes, reanudar):
             mejor = p
             M.guardar(dir_modelo / "mejor.pt", modelo_eval, {"vuelta": v, "parecido": p, "lado": aj["lado"],
                                                              "figura": con_figura,
-                                                             "limite_silueta": aj["limitar_silueta"]})
+                                                             "limite_silueta": aj["limitar_silueta"],
+                                                             "persona": con_persona})
         guardar_ultima(v)
         (dir_modelo / "historial.json").write_text(json.dumps({"parecido": historial, "mejor": mejor}), encoding="utf-8")
         sched.step()

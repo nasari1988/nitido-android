@@ -50,6 +50,10 @@ def correr(avisar=lambda tipo, datos: None, con_sdk=True, vueltas=120):
     def log(t):
         avisar("log", {"texto": t})
 
+    # las fotos inventadas no tienen personas reales: ahí se usa el método de fondo liso; el detector
+    # de MediaPipe se prueba aparte en su propio paso
+    os.environ["NITIDO_SIN_PERSONA"] = "1"
+
     # 1 · entorno
     def entorno():
         m = instalar.leer_marca() or {}
@@ -300,6 +304,24 @@ def correr(avisar=lambda tipo, datos: None, con_sdk=True, vueltas=120):
             (" · " + ", ".join(problemas) if problemas else "")
     pr.paso("Envío por Wi-Fi (servidor, QR, clave de un solo uso)", wifi)
 
+    # 9 · detector de personas (MediaPipe)
+    def detector():
+        import time
+
+        import numpy as np
+
+        from . import persona
+        with persona.Detector(lambda t: log("  " + t)) as det:
+            foto = np.full((900, 600, 3), 200, np.uint8)
+            t0 = time.time()
+            for _ in range(3):
+                mascara = det.persona(foto)
+            ms = (time.time() - t0) / 3 * 1000
+        ok = mascara.shape == (900, 600) and np.isfinite(mascara).all()
+        return ("ok" if ok else "falla"), f"{persona.NOMBRE} {persona.VERSION} · huella {persona.huella_fijada()[:16]}… · " \
+                                         f"{ms:.0f} ms por foto · proceso aparte, sin red ni claves"
+    pr.paso("Detector de personas (MediaPipe, recorte y silueta con cualquier fondo)", detector)
+
     # 9 · cuánto aguanta la tarjeta al tamaño real
     def rendimiento():
         import torch
@@ -380,6 +402,7 @@ def correr(avisar=lambda tipo, datos: None, con_sdk=True, vueltas=120):
 
 
 def _terminar(pr, tmp, avisar):
+    os.environ.pop("NITIDO_SIN_PERSONA", None)  # tus proyectos sí usan el detector
     instalar.soltar_memoria_tarjeta()
     rutas.REGISTROS.mkdir(parents=True, exist_ok=True)
     fecha = time.strftime("%Y%m%d-%H%M%S")

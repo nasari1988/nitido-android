@@ -70,7 +70,8 @@ def exportar(ruta_pt, destino, lado):
         raise Paro(f"el ONNX no da lo mismo que el modelo de PyTorch (diferencia {dif:.4f})")
     return {"ops": sorted(ops), "dif_pytorch": dif, "vuelta": datos.get("vuelta"), "parecido": datos.get("parecido"),
             "parametros": M.parametros(net), "figura": bool(getattr(net, "figura", False)),
-            "limite_silueta": bool(getattr(net, "limite_silueta", False))}
+            "limite_silueta": bool(getattr(net, "limite_silueta", False)),
+            "persona": bool(getattr(net, "persona", False))}
 
 
 def simular_cuantizado(onnx_path, sim_path, calib):
@@ -232,6 +233,9 @@ def convertir(carpeta_proyecto, avisar, paso=lambda clave, estado, texto="": Non
                          "como": "ver nitido/modelo.py limite_silueta(): multiplicar la corrección por la silueta "
                                 "del antes agrandada; solo si el fondo es liso"}
                         if exp.get("limite_silueta") else {"limitar": False}),
+            "persona": ({"modelo": "MediaPipe selfie_multiclass_256x256 float32/1", "persona": "1 - clase 0 (fondo)",
+                         "entrada": "RGB 0-1, 256x256, la foto rellenada a cuadrado", "umbral": 0.5}
+                        if exp.get("persona") else None),
             "sdk": sdk.VERSION, "dsp_arch": sdk.DSP_ARCH, "soc_id": sdk.SOC_ID, "comparacion": comp,
             "nota_npu": "modelo chico: medir en el teléfono si conviene CPU o NPU" if macs < 5e8 else ""}
     epctx.crear(ctx_json, destino / f"{NOMBRE}_ctx.onnx", f"{NOMBRE}.bin", sdk.VERSION, extra=info)

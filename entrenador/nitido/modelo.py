@@ -247,11 +247,16 @@ def silueta(img, ref, umbral=0.08, ancho=0.02):
 MARGEN_SILUETA = 0.04  # cuánto puede salirse el cambio del contorno del «antes» (fracción del lado)
 
 
-def limite_silueta(antes, margen=MARGEN_SILUETA):
+def limite_silueta(antes, persona=None, margen=MARGEN_SILUETA):
     """Dónde puede cambiar la foto: la silueta del «antes» agrandada un margen y con la orilla suave.
-    Si el fondo no es liso, toda la foto (no se puede saber dónde está la persona)."""
+    `persona` (B×1×L×L) viene de MediaPipe; donde vale −1 no se sabe y se usa el fondo liso.
+    Si no hay ni persona ni fondo liso, toda la foto."""
     ref, liso = fondo(antes)
     cuerpo = (silueta(antes, ref) > 0.5).float()
+    if persona is not None:
+        tiene = persona.flatten(1).amin(1) >= 0
+        cuerpo = torch.where(tiene[:, None, None, None], (persona > 0.5).float(), cuerpo)
+        liso = liso | tiene
     r = max(1, round(margen * antes.shape[-1]))
     cuerpo = F.max_pool2d(cuerpo, 2 * r + 1, 1, r)
     s = max(1, r // 2)
@@ -285,4 +290,5 @@ def cargar(ruta, dispositivo="cpu"):
     m.load_state_dict(datos["estado"])
     m.figura = bool(datos.get("figura", False))  # entrenado recortado a la figura (ver aplicar.py)
     m.limite_silueta = bool(datos.get("limite_silueta", False))  # el cambio solo dentro de la silueta
+    m.persona = bool(datos.get("persona", False))  # entrenado con la persona de MediaPipe
     return m.to(dispositivo).eval(), datos

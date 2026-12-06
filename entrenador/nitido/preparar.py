@@ -16,7 +16,7 @@ import numpy as np
 from PIL import Image, ImageOps
 
 Image.MAX_IMAGE_PIXELS = 300_000_000
-VERSION_PREPARACION = 3  # si cambia, se vuelve a preparar todo
+VERSION_PREPARACION = 4  # si cambia, se vuelve a preparar todo
 
 
 # ---------- lectura ----------
@@ -136,16 +136,17 @@ def unir(c1, c2):
     return min(c1[0], c2[0]), min(c1[1], c2[1]), max(c1[2], c2[2]), max(c1[3], c2[3])
 
 
-def firma(*rutas):
-    h = hashlib.sha1(str(VERSION_PREPARACION).encode())
+def firma(*rutas, extra=""):
+    h = hashlib.sha1(f"{VERSION_PREPARACION}{extra}".encode())
     for r in rutas:
         st = Path(r).stat()
         h.update(f"{r}|{st.st_size}|{st.st_mtime_ns}".encode())
     return h.hexdigest()[:16]
 
 
-def preparar_par(antes_ruta, despues_ruta, lado, destino, clave):
-    """Prepara un par y guarda <clave>_a.png, <clave>_d.png y <clave>_m.png en `destino`."""
+def preparar_par(antes_ruta, despues_ruta, lado, destino, clave, det=None):
+    """Prepara un par y guarda <clave>_a.png, <clave>_d.png y <clave>_m.png en `destino` (y <clave>_p.png,
+    la persona del «antes», si hay detector de personas)."""
     info = {"nombre": Path(antes_ruta).name, "antes": str(antes_ruta), "despues": str(despues_ruta), "clave": clave}
     try:
         a_full = leer_rgb(antes_ruta, lado * 2)
@@ -168,13 +169,22 @@ def preparar_par(antes_ruta, despues_ruta, lado, destino, clave):
         px = esc * (math.cos(ang) * cx - math.sin(ang) * cy) + al["dx"]
         py = esc * (math.sin(ang) * cx + math.cos(ang) * cy) + al["dy"]
         mov = math.hypot(px - cx, py - cy) / max(s_a, 1e-6)
-    caja = unir(figura(a), figura(d_al))  # la figura del antes y la del después, para que quepan las dos
+    pers = None
+    if det is not None:  # MediaPipe: funciona con cualquier fondo
+        from . import persona
+        pers = det.persona(a)
+        caja = unir(persona.caja(pers, MARGEN_FIGURA), persona.caja(det.persona(d_al), MARGEN_FIGURA))
+    else:  # fondo liso
+        caja = unir(figura(a), figura(d_al))  # la figura del antes y la del después, para que quepan las dos
     info["figura"] = None
+    info["persona"] = pers is not None and float((pers > 0.5).mean()) > 0.01
     if caja:
         x0, y0, x1, y1 = caja
         info["figura"] = [round(x0 / a.shape[1], 4), round(y0 / a.shape[0], 4),
                           round(x1 / a.shape[1], 4), round(y1 / a.shape[0], 4)]
         a, d_al, valido = a[y0:y1, x0:x1], d_al[y0:y1, x0:x1], valido[y0:y1, x0:x1]
+        if pers is not None:
+            pers = pers[y0:y1, x0:x1]
     a, _ = reducir(a, lado)
     d_al, _ = reducir(d_al, lado)
     valido = cv2.resize(valido, (a.shape[1], a.shape[0]), interpolation=cv2.INTER_NEAREST)
@@ -184,7 +194,13 @@ def preparar_par(antes_ruta, despues_ruta, lado, destino, clave):
     m[arriba:arriba + a.shape[0], izq:izq + a.shape[1]] = valido
     destino = Path(destino)
     destino.mkdir(parents=True, exist_ok=True)
-    for sufijo, arr in (("a", a_c), ("d", d_c), ("m", m)):
+    guardar = [("a", a_c), ("d", d_c), ("m", m)]
+    if info["persona"]:
+        pm = np.zeros((lado, lado), np.uint8)
+        pm[arriba:arriba + a.shape[0], izq:izq + a.shape[1]] = (
+            cv2.resize(pers, (a.shape[1], a.shape[0]), interpolation=cv2.INTER_LINEAR) * 255 + 0.5).astype(np.uint8)
+        guardar.append(("p", pm))
+    for sufijo, arr in guardar:
         Image.fromarray(arr).save(destino / f"{clave}_{sufijo}.png", compress_level=1)
     tam_orig = a_full.shape[1], a_full.shape[0]
     distinto = a_full.shape[:2] != d_full.shape[:2]
@@ -222,19 +238,26 @@ def preparar_todo(carpeta_proyecto, pares, lado, avisar=None, cancelado=lambda: 
     except (OSError, ValueError):
         pass
     salida = []
-    for i, (nombre, a, d) in enumerate(pares):
-        if cancelado():
-            break
-        f = firma(a, d)
-        clave = f"p{f}"
-        e = viejo.get(f)
-        reusar = e is not None and (e["estado"] == "apartado" or (base / f"{clave}_m.png").exists())
-        if not reusar:
-            e = preparar_par(a, d, lado, base, clave)
-            e["firma"] = f
-        salida.append(e)
-        if avisar:
-            avisar(i + 1, len(pares), e)
+    from . import persona
+    motivo = []
+    det = persona.abrir(motivo.append)  # None si no se puede: se sigue con el método de fondo liso
+    try:
+        for i, (nombre, a, d) in enumerate(pares):
+            if cancelado():
+                break
+            f = firma(a, d, extra="mediapipe" if det else "")
+            clave = f"p{f}"
+            e = viejo.get(f)
+            reusar = e is not None and (e["estado"] == "apartado" or (base / f"{clave}_m.png").exists())
+            if not reusar:
+                e = preparar_par(a, d, lado, base, clave, det)
+                e["firma"] = f
+            salida.append(e)
+            if avisar:
+                avisar(i + 1, len(pares), e)
+    finally:
+        if det is not None:
+            det.cerrar()
     buenos = [e["clave"] for e in salida if e["estado"] != "apartado"]
     res = reserva(buenos)
     for e in salida:
@@ -243,7 +266,8 @@ def preparar_todo(carpeta_proyecto, pares, lado, avisar=None, cancelado=lambda: 
     buenos_n = max(1, len(buenos))
     # el modelo trabaja recortado a la figura si la mayoría de tus fotos tienen fondo liso
     indice = {"lado": lado, "version": VERSION_PREPARACION, "figura": con_figura * 2 > buenos_n,
-              "con_figura": con_figura, "pares": salida}
+              "con_figura": con_figura, "pares": salida,
+              "detector": "mediapipe" if det is not None else ("fondo liso · " + " ".join(motivo)[-300:])}
     tmp = ruta_indice.with_suffix(".tmp")
     tmp.write_text(json.dumps(indice, indent=1, ensure_ascii=False), encoding="utf-8")
     tmp.replace(ruta_indice)
