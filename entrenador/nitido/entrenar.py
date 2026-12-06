@@ -16,10 +16,13 @@ from pathlib import Path
 import numpy as np
 from PIL import Image
 
-# «Transformación» (pix2pix): generador más grande + juez; tasa más baja y solo espejo (girar personas confunde)
+# «Transformación»: la receta de tu proyecto anterior (Estudio IA, config.py y train.py): pix2pix ngf 64 con
+# InstanceNorm, lote 1, Adam 2e-4 (0.5, 0.999), L1 ×100 contra juez ×1 (aquí 1 y 0.01), silueta ×20 (aquí 0.2),
+# tasa fija la 1.ª mitad y bajando en línea recta la 2.ª, solo espejo (girar personas confunde)
 AJUSTES_TIPO = {"color": {},
-                "transformacion": {"lado": 512, "vueltas": 200, "lote": 2, "base": 32, "lr": 2e-4, "lr_juez": 2e-4,
-                                   "peso_juez": 0.02, "calentamiento": 0.1,
+                "transformacion": {"lado": 512, "vueltas": 200, "lote": 1, "base": 64, "lr": 2e-4, "lr_juez": 2e-4,
+                                   "peso_juez": 0.01, "calentamiento": 0.0, "peso_mse": 0.0, "peso_mse_juez": 0.0,
+                                   "silueta": 0.2, "decaimiento": "lineal", "recorte": 5.0,
                                    # de tu proyecto anterior: las zonas que cambian pesan 5 veces más,
                                    # aumentos geométricos leves y copia promediada (EMA)
                                    "peso_cambio": 4.0, "umbral_cambio": 0.05, "aumentos_leves": True,
@@ -27,7 +30,7 @@ AJUSTES_TIPO = {"color": {},
                                    # FP32: en la GTX 1650 (sin núcleos tensor) FP16 casi no acelera y aquí
                                    # producía valores inválidos (nan)
                                    "fp16": False}}
-AJUSTES_BASE = {"peso_cambio": 0.0, "umbral_cambio": 0.05, "aumentos_leves": False, "ema": 0.0,
+AJUSTES_BASE = {"peso_mse": 10.0, "peso_mse_juez": 2.0, "silueta": 0.0, "decaimiento": "coseno", "peso_cambio": 0.0, "umbral_cambio": 0.05, "aumentos_leves": False, "ema": 0.0,
                 "tipo": "color", "fp16": True, "lado": 768, "vueltas": 80, "lote": 4, "base": 24, "lr": 5e-4, "recorte": 0.5, "espejo": True, "giros": True,
                 "usar_cpu": False, "semilla": 7}
 
@@ -47,9 +50,15 @@ def aumento_leve(a, d, m):
     d = cv2.warpAffine(d, M, (w, h), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
     m = cv2.warpAffine(m, M, (w, h), flags=cv2.INTER_NEAREST, borderMode=cv2.BORDER_CONSTANT, borderValue=0)
     brillo, contraste = random.uniform(-0.1, 0.1) * 255, random.uniform(0.9, 1.1)
-    a = np.clip((a.astype(np.float32) - 128) * contraste + 128 + brillo, 0, 255).astype(np.uint8)
-    d = np.clip((d.astype(np.float32) - 128) * contraste + 128 + brillo, 0, 255).astype(np.uint8)
-    return a, d, m
+    sat = random.uniform(0.95, 1.05)  # saturación ±5 %
+    desenfoque = random.random() < 0.10  # 10 % de las veces, un desenfoque muy leve
+
+    def tono(x):
+        x = (x.astype(np.float32) - 128) * contraste + 128 + brillo
+        gris = x.mean(2, keepdims=True)
+        x = np.clip(gris + (x - gris) * sat, 0, 255).astype(np.uint8)
+        return cv2.GaussianBlur(x, (3, 3), 0.6) if desenfoque else x
+    return tono(a), tono(d), m
 
 
 class _Pares:
@@ -103,6 +112,32 @@ def zona_cambio(antes, despues, umbral, ensanche=15):
     return F.max_pool2d(zona, ensanche, stride=1, padding=ensanche // 2)
 
 
+def _fondo(antes):
+    """Color del fondo (la mediana de la orilla del cuadro) y si es liso (≥ 80 % de la orilla parecida)."""
+    import torch
+    orilla = torch.cat([antes[:, :, :4].flatten(2), antes[:, :, -4:].flatten(2),
+                        antes[:, :, :, :4].flatten(2), antes[:, :, :, -4:].flatten(2)], 2)
+    ref = orilla.median(2).values[..., None, None]
+    liso = ((orilla - ref[..., 0]).abs().amax(1) < 0.08).float().mean(1) >= 0.8
+    return ref, liso
+
+
+def silueta(img, ref, umbral=0.08, ancho=0.02):
+    """De tu proyecto anterior (mascara_cuerpo): 1 = cuerpo, 0 = fondo, suave en el contorno.
+    Allá el fondo era blanco; aquí es el color de la orilla de la foto."""
+    import torch
+    return torch.sigmoid(((img - ref).abs().amax(1, keepdim=True) - umbral) / ancho)
+
+
+def perdida_silueta(pred, objetivo, antes, m):
+    """Que el contorno del cuerpo coincida con tu «después». Solo en fotos con fondo liso."""
+    ref, liso = _fondo(antes)
+    if not bool(liso.any()):
+        return pred.new_zeros(())
+    k = liso.float()[:, None, None, None] * m
+    return ((silueta(pred, ref) - silueta(objetivo, ref)).abs() * k).sum() / k.sum().clamp(min=1)
+
+
 def parecido(pred, antes, despues, m):
     """Cuánto de tu edición reproduce el modelo, en %: 0 = deja la foto como estaba,
     100 = igual a tu «después». Dentro de la máscara que se le pase (foto sin relleno, o solo la zona que
@@ -143,6 +178,7 @@ def _entrenar(carpeta, aj, salida, ordenes, reanudar):
     if indice["lado"] != aj["lado"]:
         raise RuntimeError(f"los pares están preparados a {indice['lado']} y se pidió {aj['lado']}; vuelve al paso 1")
     buenos = [e for e in indice["pares"] if e["estado"] != "apartado"]
+    con_figura = any(e.get("figura") for e in buenos)
     entreno = [e for e in buenos if not e.get("reservado")]
     prueba = [e for e in buenos if e.get("reservado")] or buenos[:1]
     if not entreno:
@@ -162,11 +198,13 @@ def _entrenar(carpeta, aj, salida, ordenes, reanudar):
     gan = aj["tipo"] == "transformacion"
     amp = {"si": cuda and bool(aj["fp16"])}  # media precisión; se apaga sola si aparecen valores inválidos
     net = M.crear(aj["tipo"], aj["base"]).to(disp)
+    if aj["lado"] % M.multiplo(aj["tipo"]):
+        raise RuntimeError(f"este modelo necesita un tamaño de trabajo múltiplo de {M.multiplo(aj['tipo'])}")
     opt = torch.optim.Adam(net.parameters(), lr=aj["lr"], betas=(0.5, 0.999) if gan else (0.9, 0.999))
     escala = torch.amp.GradScaler("cuda", enabled=amp["si"])
     juez = opt_j = escala_j = None
     if gan:
-        juez = M.Juez().to(disp)
+        juez = M.juez_para(net).to(disp)
         opt_j = torch.optim.Adam(juez.parameters(), lr=aj["lr_juez"], betas=(0.5, 0.999))
         escala_j = torch.amp.GradScaler("cuda", enabled=amp["si"])
         # primero sin juez: el generador aprende a acercarse a tu «después»; el juez entra después de al menos
@@ -179,7 +217,8 @@ def _entrenar(carpeta, aj, salida, ordenes, reanudar):
     ultima = dir_modelo / "ultima.pt"
     if reanudar and ultima.exists():
         datos = torch.load(ultima, map_location=disp, weights_only=True)
-        if datos.get("tipo", "color") != aj["tipo"]:
+        if datos.get("tipo", "color") != aj["tipo"] or datos.get("arq", "unet5") != M.arq_de(net) \
+                or int(datos.get("base", 0)) != net.base:
             raise RuntimeError("el entrenamiento guardado es de otro tipo de modelo; usa «Iniciar» para empezar de cero")
         net.load_state_dict(datos["estado"])
         if gan and "juez" in datos:
@@ -196,13 +235,22 @@ def _entrenar(carpeta, aj, salida, ordenes, reanudar):
             opt.state.clear()
             vuelta0, mejor, historial = 0, float("-inf"), []
             if gan:
-                juez.load_state_dict(M.Juez().to(disp).state_dict())
+                juez.load_state_dict(M.juez_para(net).to(disp).state_dict())
                 opt_j.state.clear()
         else:
             log(f"reanudando desde la vuelta {vuelta0} (mejor hasta ahora: {mejor:.2f} %)")
-    sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(1, aj["vueltas"]), eta_min=aj["lr"] * 0.05)
+    if aj["decaimiento"] == "lineal":  # como en tu proyecto anterior: fija la 1.ª mitad, baja en línea la 2.ª
+        mitad = max(1, aj["vueltas"] // 2)
+        factor = lambda e: max(0.0, 1.0 - (e - mitad) / float(aj["vueltas"] - mitad + 1)) if e >= mitad else 1.0  # noqa: E731
+        sched = torch.optim.lr_scheduler.LambdaLR(opt, factor)
+        sched_j = torch.optim.lr_scheduler.LambdaLR(opt_j, factor) if gan else None
+    else:
+        sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(1, aj["vueltas"]), eta_min=aj["lr"] * 0.05)
+        sched_j = None
     for _ in range(vuelta0):
         sched.step()
+        if sched_j:
+            sched_j.step()
 
     ds = _Pares(carpeta / "preparados", entreno, aj["espejo"], aj["giros"], True, leves=aj["aumentos_leves"])
     ds_prueba = _Pares(carpeta / "preparados", prueba, False, False, False)
@@ -210,6 +258,11 @@ def _entrenar(carpeta, aj, salida, ordenes, reanudar):
     ds_vistos = _Pares(carpeta / "preparados", entreno[:: max(1, len(entreno) // 8)][:8], False, False, False)
     if aj["aumentos_leves"]:
         log("aumentos leves: giro ±5°, escala ±5 %, desplazamiento ±3 %, brillo ±10 % (iguales en antes y después)")
+    if con_figura:
+        log(f"recortado a la figura en {sum(1 for e in buenos if e.get('figura'))} de {len(buenos)} pares "
+            "(fondo liso, como el modo «figura» de tu proyecto anterior)")
+    if aj["silueta"]:
+        log("silueta: el contorno del cuerpo debe coincidir con tu «después» (en fotos con fondo liso)")
     if aj["peso_cambio"]:
         log(f"las zonas que cambias pesan {1 + aj['peso_cambio']:.0f} veces más; el parecido se mide en esas zonas")
 
@@ -250,7 +303,7 @@ def _entrenar(carpeta, aj, salida, ordenes, reanudar):
 
     def guardar_ultima(v):
         extra = {"opt": opt.state_dict(), "escala": escala.state_dict(), "vuelta": v,
-                 "mejor": mejor, "historial": historial, "lote": lote, "lado": aj["lado"]}
+                 "mejor": mejor, "historial": historial, "lote": lote, "lado": aj["lado"], "figura": con_figura}
         if gan:
             extra.update(juez=juez.state_dict(), opt_juez=opt_j.state_dict())
         if ema_net is not None:
@@ -326,7 +379,12 @@ def _entrenar(carpeta, aj, salida, ordenes, reanudar):
                         err, n = (pred - objetivo) * m, (m.sum() * 3).clamp(min=1)
                     # con juez, poco MSE: mucho empuja hacia un «promedio» borroso, pero algo evita volver a
                     # atorarse en «no cambiar nada»
-                    perdida = err.abs().sum() / n + (2 if con_juez else 10) * (err ** 2).sum() / n
+                    peso_mse = aj["peso_mse_juez"] if con_juez else aj["peso_mse"]
+                    perdida = err.abs().sum() / n
+                    if peso_mse:
+                        perdida = perdida + peso_mse * (err ** 2).sum() / n
+                    if aj["silueta"]:
+                        perdida = perdida + aj["silueta"] * perdida_silueta(pred, objetivo, x[:, :3], m)
                     if con_juez:
                         # en el relleno, la foto falsa lleva lo mismo que la real: el juez solo juzga la foto
                         falsa = pred * m + objetivo * (1 - m)
@@ -429,10 +487,13 @@ def _entrenar(carpeta, aj, salida, ordenes, reanudar):
         es_mejor = p > mejor
         if es_mejor:
             mejor = p
-            M.guardar(dir_modelo / "mejor.pt", modelo_eval, {"vuelta": v, "parecido": p, "lado": aj["lado"]})
+            M.guardar(dir_modelo / "mejor.pt", modelo_eval, {"vuelta": v, "parecido": p, "lado": aj["lado"],
+                                                             "figura": con_figura})
         guardar_ultima(v)
         (dir_modelo / "historial.json").write_text(json.dumps({"parecido": historial, "mejor": mejor}), encoding="utf-8")
         sched.step()
+        if sched_j:
+            sched_j.step()
         salida.put({"tipo": "vuelta", "vuelta": v + 1, "parecido": p, "mejor": mejor, "es_mejor": es_mejor,
                     "historial": historial})
         salida.put({"tipo": "ejemplo", "vuelta": v + 1, "png": [_png(z) for z in ejemplo]})

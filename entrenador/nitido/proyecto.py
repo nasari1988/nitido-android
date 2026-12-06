@@ -29,8 +29,8 @@ class Proyecto:
     carpeta_despues: str = ""
     carpeta_prueba: str = ""
     aumentos: dict = field(default_factory=lambda: {"espejo": True, "giros": True})
-    entreno: dict = field(default_factory=lambda: {"tipo": "transformacion", "lado": 512, "vueltas": 200, "lote": 2,
-                                                   "base": 32})
+    entreno: dict = field(default_factory=lambda: {"tipo": "transformacion", "lado": 512, "vueltas": 200, "lote": 1,
+                                                   "base": 64, "receta": 2})
     parejas: dict = field(default_factory=dict)  # «antes» → «después» elegido a mano
     similitud_min: int = 85  # para emparejar por contenido cuando los nombres no coinciden
     paso: int = 1
@@ -59,6 +59,10 @@ def abrir(ruta):
     datos = json.loads((ruta / "proyecto.json").read_text(encoding="utf-8"))
     conocidos = Proyecto.__dataclass_fields__.keys()
     p = Proyecto(**{k: v for k, v in datos.items() if k in conocidos and k != "ruta"}, ruta=ruta)
+    en = p.entreno
+    if en.get("tipo") == "transformacion" and en.get("receta") != 2:
+        # la transformación ahora es el pix2pix de tu proyecto anterior: tamaño 64, lote 1, al menos 200 vueltas
+        en.update(base=64, lote=1, vueltas=max(200, int(en.get("vueltas", 200))), receta=2)
     return p
 
 

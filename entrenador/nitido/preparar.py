@@ -16,7 +16,7 @@ import numpy as np
 from PIL import Image, ImageOps
 
 Image.MAX_IMAGE_PIXELS = 300_000_000
-VERSION_PREPARACION = 2  # si cambia, se vuelve a preparar todo
+VERSION_PREPARACION = 3  # si cambia, se vuelve a preparar todo
 
 
 # ---------- lectura ----------
@@ -97,6 +97,45 @@ def alinear(antes, despues):
 
 
 # ---------- un par ----------
+# ---------- recorte a la figura (de tu proyecto anterior: modo «figura», margen 5 %) ----------
+# Allá se quitaba el fondo con rembg; aquí no hace falta ningún modelo de terceros: en fotos de catálogo el fondo
+# es liso, así que la figura es lo que se aparta del color de la orilla. Si el fondo no es liso, no se recorta.
+TOL_FONDO = 28        # diferencia (0–255) que todavía cuenta como fondo
+MARGEN_FIGURA = 0.06  # margen alrededor de la figura (fracción del lado mayor de la foto)
+
+
+def figura(rgb):
+    """Caja (x0, y0, x1, y1) de la figura en píxeles de `rgb`, o None (fondo no liso o no hay figura clara)."""
+    h, w = rgb.shape[:2]
+    s = 256 / max(h, w)
+    chica = cv2.resize(rgb, (max(1, round(w * s)), max(1, round(h * s))), interpolation=cv2.INTER_AREA)
+    chica = cv2.GaussianBlur(chica, (3, 3), 0).astype(np.int16)
+    b = max(2, round(0.02 * max(chica.shape[:2])))
+    orilla = np.concatenate([chica[:b].reshape(-1, 3), chica[-b:].reshape(-1, 3),
+                             chica[:, :b].reshape(-1, 3), chica[:, -b:].reshape(-1, 3)])
+    ref = np.median(orilla, 0)
+    if (np.abs(orilla - ref).max(1) < TOL_FONDO).mean() < 0.8:
+        return None
+    cuerpo = (np.abs(chica - ref).max(2) >= TOL_FONDO).astype(np.uint8)
+    cuerpo = cv2.morphologyEx(cuerpo, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
+    filas, cols = np.where(cuerpo.sum(1) >= 2)[0], np.where(cuerpo.sum(0) >= 2)[0]
+    if len(filas) < 8 or len(cols) < 4:
+        return None
+    x0, x1, y0, y1 = cols[0] / s, (cols[-1] + 1) / s, filas[0] / s, (filas[-1] + 1) / s
+    mg = MARGEN_FIGURA * max(h, w)
+    x0, y0 = max(0, int(x0 - mg)), max(0, int(y0 - mg))
+    x1, y1 = min(w, int(math.ceil(x1 + mg))), min(h, int(math.ceil(y1 + mg)))
+    if (x1 - x0) * (y1 - y0) > 0.9 * w * h:
+        return None  # casi toda la foto: no vale la pena recortar
+    return x0, y0, x1, y1
+
+
+def unir(c1, c2):
+    if c1 is None or c2 is None:
+        return c1 or c2
+    return min(c1[0], c2[0]), min(c1[1], c2[1]), max(c1[2], c2[2]), max(c1[3], c2[3])
+
+
 def firma(*rutas):
     h = hashlib.sha1(str(VERSION_PREPARACION).encode())
     for r in rutas:
@@ -113,14 +152,32 @@ def preparar_par(antes_ruta, despues_ruta, lado, destino, clave):
         d_full = leer_rgb(despues_ruta, lado * 2)
     except (OSError, ValueError) as e:
         return dict(info, estado="apartado", detalle=f"no se pudo abrir: {e}")
-    a, s_a = reducir(a_full, lado)
-    d, _ = reducir(d_full, lado)
+    # se alinea al doble del tamaño de trabajo: si luego se recorta a la figura, aún queda detalle
+    a, s_a = reducir(a_full, lado * 2)
+    d, _ = reducir(d_full, lado * 2)
     d_al, valido, al = alinear(a, d)
     info["alineacion"] = al
     if d_al is None:
         return dict(info, estado="apartado", detalle=al["motivo"])
     # donde no hay imagen tras alinear, se pone el «antes» (no cuenta: la máscara vale 0)
     d_al = np.where(valido[..., None] > 0, d_al, a)
+    mov = 0.0  # cuánto se movió el centro de la foto, en píxeles de la foto original
+    if al.get("corregido"):
+        cx, cy = a.shape[1] / 2, a.shape[0] / 2
+        ang, esc = math.radians(al["giro"]), al["escala"]
+        px = esc * (math.cos(ang) * cx - math.sin(ang) * cy) + al["dx"]
+        py = esc * (math.sin(ang) * cx + math.cos(ang) * cy) + al["dy"]
+        mov = math.hypot(px - cx, py - cy) / max(s_a, 1e-6)
+    caja = unir(figura(a), figura(d_al))  # la figura del antes y la del después, para que quepan las dos
+    info["figura"] = None
+    if caja:
+        x0, y0, x1, y1 = caja
+        info["figura"] = [round(x0 / a.shape[1], 4), round(y0 / a.shape[0], 4),
+                          round(x1 / a.shape[1], 4), round(y1 / a.shape[0], 4)]
+        a, d_al, valido = a[y0:y1, x0:x1], d_al[y0:y1, x0:x1], valido[y0:y1, x0:x1]
+    a, _ = reducir(a, lado)
+    d_al, _ = reducir(d_al, lado)
+    valido = cv2.resize(valido, (a.shape[1], a.shape[0]), interpolation=cv2.INTER_NEAREST)
     a_c, (arriba, izq) = rellenar(a, lado)
     d_c, _ = rellenar(d_al, lado)
     m = np.zeros((lado, lado), np.uint8)
@@ -132,21 +189,14 @@ def preparar_par(antes_ruta, despues_ruta, lado, destino, clave):
     tam_orig = a_full.shape[1], a_full.shape[0]
     distinto = a_full.shape[:2] != d_full.shape[:2]
     if al.get("corregido") or distinto:
-        # cuánto se movió el centro de la foto, en píxeles de la foto original
-        mov = 0.0
-        if al.get("corregido"):
-            cx, cy = a.shape[1] / 2, a.shape[0] / 2
-            ang, esc = math.radians(al["giro"]), al["escala"]
-            px = esc * (math.cos(ang) * cx - math.sin(ang) * cy) + al["dx"]
-            py = esc * (math.sin(ang) * cx + math.cos(ang) * cy) + al["dy"]
-            mov = math.hypot(px - cx, py - cy) / max(s_a, 1e-6)
         detalle = (f"corregido solo: {mov:.0f} px" if mov >= 1 else "corregido solo: ajuste fino") + \
             (f", giro {al['giro']:.1f}°" if abs(al["giro"]) >= 0.1 else "") \
             + (", tamaño igualado" if distinto or abs(al["escala"] - 1) >= 0.01 else "")
         if not al.get("corregido"):
             detalle = "tamaño igualado solo"
-        return dict(info, estado="corregido", detalle=detalle, tam=tam_orig)
-    return dict(info, estado="ok", detalle="alineado", tam=tam_orig)
+        return dict(info, estado="corregido", detalle=detalle + (" · recortado a la figura" if caja else ""),
+                    tam=tam_orig)
+    return dict(info, estado="ok", detalle="alineado" + (" · recortado a la figura" if caja else ""), tam=tam_orig)
 
 
 # ---------- todos ----------
@@ -189,7 +239,11 @@ def preparar_todo(carpeta_proyecto, pares, lado, avisar=None, cancelado=lambda: 
     res = reserva(buenos)
     for e in salida:
         e["reservado"] = e["clave"] in res
-    indice = {"lado": lado, "version": VERSION_PREPARACION, "pares": salida}
+    con_figura = sum(1 for e in salida if e.get("figura"))
+    buenos_n = max(1, len(buenos))
+    # el modelo trabaja recortado a la figura si la mayoría de tus fotos tienen fondo liso
+    indice = {"lado": lado, "version": VERSION_PREPARACION, "figura": con_figura * 2 > buenos_n,
+              "con_figura": con_figura, "pares": salida}
     tmp = ruta_indice.with_suffix(".tmp")
     tmp.write_text(json.dumps(indice, indent=1, ensure_ascii=False), encoding="utf-8")
     tmp.replace(ruta_indice)
@@ -201,7 +255,8 @@ def preparar_todo(carpeta_proyecto, pares, lado, avisar=None, cancelado=lambda: 
 
 
 def entrada_modelo(rgb, lado):
-    """Foto RGB uint8 → (entrada 4×lado×lado float32 [0,1], (arriba, izquierda, alto, ancho) de la foto)."""
+    """Foto RGB uint8 → (entrada 4×lado×lado float32 [0,1], (arriba, izquierda, alto, ancho) de la foto).
+    Si hay que recortar a la figura, recorta antes de llamar aquí (ver aplicar.py)."""
     r, _ = reducir(rgb, lado)
     c, (arriba, izq) = rellenar(r, lado)
     m = np.zeros((lado, lado, 1), np.float32)

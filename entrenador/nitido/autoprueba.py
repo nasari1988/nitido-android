@@ -221,7 +221,18 @@ def correr(avisar=lambda tipo, datos: None, con_sdk=True, vueltas=120):
         txt = f"{'procesador' if usar_cpu else 'tarjeta'} · vestido rojo → ropa deportiva con franjas · {len(hist)} " \
               f"vueltas · parecido: " + " → ".join(f"{v:.0f} %" for v in hist[:: max(1, len(hist) // 6)]) + \
               f" · mejor {mejor:.1f} % · {(time.time() - t0) / max(1, len(hist)):.1f} s por vuelta (13 pares, 256×256)"
-        return ("ok" if mejor >= 25 else "aviso"), txt + ("" if mejor >= 25 else " · aprendió poco")
+        # recorte a la figura (fondo liso de catálogo): debe encontrar la figura; con fondo con textura, no recortar
+        import cv2
+        import numpy as np
+        liso = np.full((900, 600, 3), 236, np.uint8)
+        cv2.ellipse(liso, (300, 500), (90, 280), 0, 0, 360, (180, 40, 50), -1)
+        cv2.circle(liso, (300, 180), 60, (200, 160, 140), -1)
+        caja = P.figura(liso)
+        textura = (np.random.default_rng(1).random((900, 600, 3)) * 255).astype(np.uint8)
+        fig_ok = caja is not None and caja[0] < 210 and caja[2] > 390 and caja[1] < 120 and P.figura(textura) is None
+        txt += " · recorte a la figura: " + ("ok" if fig_ok else f"falló ({caja})")
+        bien = mejor >= 25 and fig_ok
+        return ("ok" if bien else "aviso"), txt + ("" if mejor >= 25 else " · aprendió poco")
     pr.paso("Entrenamiento de transformación (cambio de ropa, con juez)", transformacion)
 
     # 6 · aplicar a una foto nueva
@@ -323,9 +334,9 @@ def correr(avisar=lambda tipo, datos: None, con_sdk=True, vueltas=120):
                     continue
             else:
                 res.append(f"{lado}: no cabe ni con lote 1")
-        # transformación: generador (32) + juez, como en el entrenamiento real
+        # transformación: el pix2pix de tu proyecto anterior (64) + su juez, como en el entrenamiento real
         del net, opt
-        g, j = M.Transformacion(32).cuda(), M.Juez().cuda()
+        g, j = M.Pix2Pix(64).cuda(), M.JuezPix2Pix().cuda()
         og, oj = torch.optim.Adam(g.parameters()), torch.optim.Adam(j.parameters())
         for lado in (512, 768):
             for lote in (2, 1):
@@ -338,7 +349,7 @@ def correr(avisar=lambda tipo, datos: None, con_sdk=True, vueltas=120):
                     for _ in range(3):  # en FP32, como el entrenamiento real de transformación
                         if True:
                             pred = x[:, :3] + g(x).float()
-                            lg = (pred - y).abs().mean() + 0.02 * ((j(x, pred).float() - 1) ** 2).mean()
+                            lg = (pred - y).abs().mean() + 0.01 * ((j(x, pred).float() - 1) ** 2).mean()
                         og.zero_grad()
                         lg.backward()
                         og.step()
@@ -351,7 +362,7 @@ def correr(avisar=lambda tipo, datos: None, con_sdk=True, vueltas=120):
                     s = (time.time() - t0) / 3 / lote
                     res.append(f"transformación {lado}: lote {lote} cabe "
                                f"({torch.cuda.max_memory_allocated() / 1e9:.1f} GB, {s:.2f} s por ejemplo)")
-                    medidas[f"transformacion:{lado}"] = {"lote": lote, "s_ejemplo": round(s, 3)}
+                    medidas[f"pix2pix:{lado}"] = {"lote": lote, "s_ejemplo": round(s, 3)}
                     break
                 except torch.cuda.OutOfMemoryError:
                     continue

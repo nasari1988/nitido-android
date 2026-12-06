@@ -306,10 +306,10 @@ class Ventana(QMainWindow):
         f.addRow("Lote inicial:", lote)
         f.addRow("Tamaño del modelo:", base)
         TAMANOS = {"color": ((16, "Chico (más rápido)"), (24, "Normal"), (32, "Grande (más detalle, más lento)")),
-                   "transformacion": ((24, "Chico (más rápido)"), (32, "Normal"), (48, "Grande (más detalle, más lento)"),
-                                      (64, "Muy grande (como tu proyecto anterior; lote 1)"))}
+                   "transformacion": ((32, "Chico (más rápido)"), (48, "Mediano"),
+                                      (64, "Como tu proyecto anterior (recomendado)"))}
         SUGERIDO = {"color": {"lado": 768, "vueltas": 80, "lote": 4, "base": 24},
-                    "transformacion": {"lado": 512, "vueltas": 200, "lote": 2, "base": 32}}
+                    "transformacion": {"lado": 512, "vueltas": 200, "lote": 1, "base": 64}}
 
         def poner(tipo, valores):
             for k, b in botones_tipo.items():
@@ -320,8 +320,8 @@ class Ventana(QMainWindow):
             base.clear()
             for v, t in TAMANOS[tipo]:
                 base.addItem(t, v)
-            base.setCurrentIndex(max(0, base.findData(int(valores.get("base", 0)))) if
-                                 base.findData(int(valores.get("base", 0))) >= 0 else 1)
+            i = base.findData(int(valores.get("base", 0)))
+            base.setCurrentIndex(i if i >= 0 else max(0, base.findData(SUGERIDO[tipo]["base"])))
             d.tipo = tipo
 
         for k, b in botones_tipo.items():
@@ -341,7 +341,7 @@ class Ventana(QMainWindow):
         if d.exec() != QDialog.Accepted:
             return
         nuevo = {"tipo": d.tipo, "lado": lado.currentData(), "vueltas": vueltas.value(), "lote": lote.value(),
-                 "base": base.currentData()}
+                 "base": base.currentData(), "receta": 2}
         cambio_lado = nuevo["lado"] != int(en.get("lado", 768))
         de_cero = cambio_lado or nuevo["tipo"] != tipo_actual or nuevo["base"] != int(en.get("base", 24))
         if de_cero:

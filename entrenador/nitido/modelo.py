@@ -115,12 +115,108 @@ class Juez(nn.Module):
         return self.red(torch.cat([antes_y_mascara, despues], 1))
 
 
-TIPOS = {"color": MiEdicion, "transformacion": Transformacion}
+# ── Reusado de tu proyecto anterior (Estudio IA, model.py): U-Net pix2pix de 8 niveles con InstanceNorm,
+# LeakyReLU, convoluciones transpuestas, dropout en el fondo y salida «solo la diferencia» que empieza casi
+# como copia exacta. Cambios: entra la máscara como 4.º canal y la diferencia se da en escala 0–1.
+def _iniciar_pesos(m):
+    if isinstance(m, (nn.Conv2d, nn.ConvTranspose2d)):
+        nn.init.normal_(m.weight, 0.0, 0.02)
+    elif isinstance(m, nn.InstanceNorm2d) and m.weight is not None:
+        nn.init.normal_(m.weight, 1.0, 0.02)
+        nn.init.zeros_(m.bias)
 
 
-def crear(tipo="color", base=None):
-    clase = TIPOS[tipo]
+def _baja(ci, co, norma=True):
+    capas = [nn.Conv2d(ci, co, 4, 2, 1, bias=not norma)]
+    if norma:
+        capas.append(nn.InstanceNorm2d(co, affine=True))
+    return nn.Sequential(*capas, nn.LeakyReLU(0.2, inplace=True))
+
+
+class _Sube(nn.Module):
+    def __init__(self, ci, co, dropout=0.0):
+        super().__init__()
+        capas = [nn.ConvTranspose2d(ci, co, 4, 2, 1, bias=False), nn.InstanceNorm2d(co, affine=True)]
+        if dropout:
+            capas.append(nn.Dropout(dropout))
+        self.red = nn.Sequential(*capas, nn.ReLU(inplace=True))
+
+    def forward(self, x, salto):
+        return torch.cat([self.red(x), salto], 1)
+
+
+class Pix2Pix(nn.Module):
+    """Generador de tu proyecto anterior (ngf = base; tu proyecto usaba 64). Baja 8 veces: el lado de trabajo
+    debe ser múltiplo de 256 (512, 768, 1024)."""
+    MULTIPLO = 256
+
+    def __init__(self, base=64):
+        super().__init__()
+        g = base
+        self.base = g
+        self.d1 = nn.Sequential(nn.Conv2d(4, g, 4, 2, 1), nn.LeakyReLU(0.2, inplace=True))
+        self.d2, self.d3, self.d4 = _baja(g, g * 2), _baja(g * 2, g * 4), _baja(g * 4, g * 8)
+        self.d5, self.d6, self.d7 = _baja(g * 8, g * 8), _baja(g * 8, g * 8), _baja(g * 8, g * 8)
+        self.d8 = _baja(g * 8, g * 8, norma=False)
+        self.u1 = _Sube(g * 8, g * 8, 0.5)
+        self.u2 = _Sube(g * 16, g * 8, 0.5)
+        self.u3 = _Sube(g * 16, g * 8, 0.5)
+        self.u4 = _Sube(g * 16, g * 8)
+        self.u5 = _Sube(g * 16, g * 4)
+        self.u6 = _Sube(g * 8, g * 2)
+        self.u7 = _Sube(g * 4, g)
+        self.u8 = nn.ConvTranspose2d(g * 2, 3, 4, 2, 1)
+        self.apply(_iniciar_pesos)
+        with torch.no_grad():  # iniciar_residual_identidad: al empezar, casi una copia exacta de la foto
+            self.u8.weight.mul_(0.01)
+            self.u8.bias.zero_()
+
+    def forward(self, x):
+        e1 = self.d1(x); e2 = self.d2(e1); e3 = self.d3(e2); e4 = self.d4(e3)  # noqa: E702
+        e5 = self.d5(e4); e6 = self.d6(e5); e7 = self.d7(e6); e8 = self.d8(e7)  # noqa: E702
+        y = self.u1(e8, e7); y = self.u2(y, e6); y = self.u3(y, e5); y = self.u4(y, e4)  # noqa: E702
+        y = self.u5(y, e3); y = self.u6(y, e2); y = self.u7(y, e1)  # noqa: E702
+        return torch.tanh(self.u8(y))  # la diferencia, entre −1 y 1
+
+
+class JuezPix2Pix(nn.Module):
+    """El discriminador PatchGAN 70×70 de tu proyecto anterior (con InstanceNorm). Solo en la PC."""
+
+    def __init__(self, base=64):
+        super().__init__()
+        c = base
+        self.red = nn.Sequential(
+            nn.Conv2d(7, c, 4, 2, 1), nn.LeakyReLU(0.2, True),
+            nn.Conv2d(c, c * 2, 4, 2, 1, bias=False), nn.InstanceNorm2d(c * 2), nn.LeakyReLU(0.2, True),
+            nn.Conv2d(c * 2, c * 4, 4, 2, 1, bias=False), nn.InstanceNorm2d(c * 4), nn.LeakyReLU(0.2, True),
+            nn.Conv2d(c * 4, c * 8, 4, 1, 1, bias=False), nn.InstanceNorm2d(c * 8), nn.LeakyReLU(0.2, True),
+            nn.Conv2d(c * 8, 1, 4, 1, 1))
+        self.apply(_iniciar_pesos)
+
+    def forward(self, antes_y_mascara, despues):
+        return self.red(torch.cat([antes_y_mascara, despues], 1))
+
+
+TIPOS = {"color": MiEdicion, "transformacion": Pix2Pix}
+# modelos de transformación guardados antes del 6-dic-2026 (sin «arq»): la red propia de 5 niveles
+ARQUITECTURAS = {"pix2pix": Pix2Pix, "unet5": Transformacion, "mi_edicion": MiEdicion}
+
+
+def crear(tipo="color", base=None, arq=None):
+    clase = ARQUITECTURAS[arq] if arq else TIPOS[tipo]
     return clase(base) if base else clase()
+
+
+def arq_de(modelo):
+    return {Pix2Pix: "pix2pix", Transformacion: "unet5", MiEdicion: "mi_edicion"}[type(modelo)]
+
+
+def juez_para(modelo):
+    return JuezPix2Pix() if isinstance(modelo, Pix2Pix) else Juez()
+
+
+def multiplo(tipo):
+    return getattr(TIPOS[tipo], "MULTIPLO", 8)
 
 
 def aplicar_correccion(x, correccion):
@@ -133,11 +229,11 @@ def parametros(m):
 
 
 def tipo_de(modelo):
-    return "transformacion" if isinstance(modelo, Transformacion) else "color"
+    return "transformacion" if isinstance(modelo, (Transformacion, Pix2Pix)) else "color"
 
 
 def guardar(ruta, modelo, extra=None):
-    datos = {"tipo": tipo_de(modelo), "base": modelo.base, "estado": modelo.state_dict()}
+    datos = {"tipo": tipo_de(modelo), "arq": arq_de(modelo), "base": modelo.base, "estado": modelo.state_dict()}
     if extra:
         datos.update(extra)
     tmp = str(ruta) + ".tmp"
@@ -148,6 +244,9 @@ def guardar(ruta, modelo, extra=None):
 
 def cargar(ruta, dispositivo="cpu"):
     datos = torch.load(ruta, map_location=dispositivo, weights_only=True)
-    m = crear(datos.get("tipo", "color"), int(datos.get("base", 24)))
+    tipo = datos.get("tipo", "color")
+    arq = datos.get("arq") or ("unet5" if tipo == "transformacion" else "mi_edicion")
+    m = crear(tipo, int(datos.get("base", 24)), arq)
     m.load_state_dict(datos["estado"])
+    m.figura = bool(datos.get("figura", False))  # entrenado recortado a la figura (ver aplicar.py)
     return m.to(dispositivo).eval(), datos

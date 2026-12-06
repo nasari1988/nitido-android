@@ -14,9 +14,12 @@ from PIL import Image
 
 from .. import VERSION as VERSION_APP
 from . import epctx, sdk
+from .. import preparar
 
 NOMBRE = "mi_edicion"
-OPS_NPU = {"Conv", "Relu", "Resize", "Concat", "Add", "GlobalAveragePool", "Constant"}
+OPS_NPU = {"Conv", "Relu", "Resize", "Concat", "Add", "GlobalAveragePool", "Constant",
+           # el pix2pix de tu proyecto anterior: también los hace la NPU (HTP v73)
+           "ConvTranspose", "InstanceNormalization", "LeakyRelu", "Tanh"}
 LIMITE_MEDIA = 0.006   # diferencia media de la corrección (escala 0–1) entre ONNX y la simulación cuantizada
 LIMITE_P99 = 0.04      # el 99 % de los píxeles por debajo de esto
 N_CALIBRACION = 32
@@ -65,7 +68,7 @@ def exportar(ruta_pt, destino, lado):
     if dif > 1e-3:
         raise Paro(f"el ONNX no da lo mismo que el modelo de PyTorch (diferencia {dif:.4f})")
     return {"ops": sorted(ops), "dif_pytorch": dif, "vuelta": datos.get("vuelta"), "parecido": datos.get("parecido"),
-            "parametros": M.parametros(net)}
+            "parametros": M.parametros(net), "figura": bool(getattr(net, "figura", False))}
 
 
 def simular_cuantizado(onnx_path, sim_path, calib):
@@ -218,6 +221,11 @@ def convertir(carpeta_proyecto, avisar, paso=lambda clave, estado, texto="": Non
             "entrada": [1, 4, lado, lado], "salida": [1, 3, lado, lado],
             "uso": "entrada = foto reducida y rellenada a cuadrado (repitiendo la orilla) + máscara (1 foto, 0 relleno); "
                    "salida = corrección: recortar la zona de la foto, agrandarla al tamaño original y sumarla",
+            "recorte": ({"modo": "figura", "tol_fondo": preparar.TOL_FONDO, "margen": preparar.MARGEN_FIGURA,
+                         "orilla": 0.02, "difuminado": 0.02,
+                         "como": "ver nitido/preparar.py figura() y nitido/aplicar.py: si el fondo es liso, recortar a "
+                                "la figura, aplicar ahí y pegar la corrección con la orilla difuminada"}
+                        if exp["figura"] else {"modo": "foto completa"}),
             "sdk": sdk.VERSION, "dsp_arch": sdk.DSP_ARCH, "soc_id": sdk.SOC_ID, "comparacion": comp,
             "nota_npu": "modelo chico: medir en el teléfono si conviene CPU o NPU" if macs < 5e8 else ""}
     epctx.crear(ctx_json, destino / f"{NOMBRE}_ctx.onnx", f"{NOMBRE}.bin", sdk.VERSION, extra=info)
