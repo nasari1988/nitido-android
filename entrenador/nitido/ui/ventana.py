@@ -1,5 +1,5 @@
 """La ventana principal: menús, barra lateral con los 5 pasos, el paso abierto y el monitor."""
-from PySide6.QtCore import QThread, QUrl, Signal
+from PySide6.QtCore import Qt, QThread, QUrl, Signal
 from PySide6.QtGui import QAction, QDesktopServices, QGuiApplication, QKeySequence
 from PySide6.QtWidgets import (QApplication, QComboBox, QDialog, QDialogButtonBox, QFormLayout, QHBoxLayout,
                                QInputDialog, QLabel, QMainWindow, QPlainTextEdit, QPushButton, QSpinBox,
@@ -261,29 +261,75 @@ class Ventana(QMainWindow):
 
     def _ajustes_avanzados(self):
         en = self.p.entreno
+        tipo_actual = en.get("tipo", "color")
         d = QDialog(self)
         d.setWindowTitle("Ajustes avanzados del entrenamiento")
+        d.setMinimumWidth(720)
         f = QFormLayout(d)
-        lado = QComboBox()
+        f.setSpacing(14)
+
+        # tipo de modelo: dos tarjetas elegibles
+        tipos = {"transformacion": ("Transformación", "Aprende a cambiar contenido, como la ropa. Pix2pix propio, "
+                                                      "sin modelos de terceros."),
+                 "color": ("Tono y color", "Solo ajusta color, tono y luz. Más chico y rápido.")}
+        caja_tipo = QWidget()
+        ht = QHBoxLayout(caja_tipo)
+        ht.setContentsMargins(0, 0, 0, 0)
+        botones_tipo = {}
+        for clave, (titulo, desc) in tipos.items():
+            b = QPushButton()
+            b.setCheckable(True)
+            b.setMinimumSize(250, 92)
+            b.setStyleSheet("QPushButton{text-align:left;padding:0;min-height:96px}"
+                            "QPushButton:checked{border:2px solid #0B7A67;background:#E3F4F0}")
+            vb = QVBoxLayout(b)
+            vb.setContentsMargins(14, 10, 14, 10)
+            vb.setSpacing(2)
+            for texto, clase in ((titulo, "fuerte"), (desc, "lbl")):
+                l = etiqueta(texto, clase, ajustar=True)
+                l.setAttribute(Qt.WA_TransparentForMouseEvents)
+                vb.addWidget(l)
+            botones_tipo[clave] = b
+            ht.addWidget(b, 1)
+        f.addRow("Tipo de modelo:", caja_tipo)
+
+        lado, vueltas, lote, base = QComboBox(), QSpinBox(), QSpinBox(), QComboBox()
         for x in (512, 768, 1024):
             lado.addItem(f"{x}×{x}", x)
-        lado.setCurrentIndex(max(0, [512, 768, 1024].index(int(en.get("lado", 768))) if int(en.get("lado", 768))
-                                 in (512, 768, 1024) else 2))
-        vueltas, lote, base = QSpinBox(), QSpinBox(), QComboBox()
-        vueltas.setRange(5, 500)
-        vueltas.setValue(int(en.get("vueltas", 80)))
+        vueltas.setRange(5, 1000)
         lote.setRange(1, 16)
-        lote.setValue(int(en.get("lote", 4)))
-        for t, v in (("Chico (más rápido)", 16), ("Normal", 24), ("Grande (más detalle, más lento)", 32)):
-            base.addItem(t, v)
-        base.setCurrentIndex({16: 0, 24: 1, 32: 2}.get(int(en.get("base", 24)), 1))
         for w in (lado, vueltas, lote, base):
             w.setMinimumHeight(36)
         f.addRow("Tamaño de trabajo:", lado)
         f.addRow("Vueltas:", vueltas)
-        f.addRow("Lote inicial (baja solo si se llena la memoria):", lote)
+        f.addRow("Lote inicial:", lote)
         f.addRow("Tamaño del modelo:", base)
-        f.addRow(QLabel("Cambiar el tamaño de trabajo vuelve a preparar los pares y empieza de cero."))
+        TAMANOS = {"color": ((16, "Chico (más rápido)"), (24, "Normal"), (32, "Grande (más detalle, más lento)")),
+                   "transformacion": ((24, "Chico (más rápido)"), (32, "Normal"), (48, "Grande (más detalle, más lento)"))}
+        SUGERIDO = {"color": {"lado": 768, "vueltas": 80, "lote": 4, "base": 24},
+                    "transformacion": {"lado": 512, "vueltas": 200, "lote": 2, "base": 32}}
+
+        def poner(tipo, valores):
+            for k, b in botones_tipo.items():
+                b.setChecked(k == tipo)
+            lado.setCurrentIndex(max(0, lado.findData(int(valores.get("lado", 768)))))
+            vueltas.setValue(int(valores.get("vueltas", 80)))
+            lote.setValue(int(valores.get("lote", 4)))
+            base.clear()
+            for v, t in TAMANOS[tipo]:
+                base.addItem(t, v)
+            base.setCurrentIndex(max(0, base.findData(int(valores.get("base", 0)))) if
+                                 base.findData(int(valores.get("base", 0))) >= 0 else 1)
+            d.tipo = tipo
+
+        for k, b in botones_tipo.items():
+            b.clicked.connect(lambda _=False, k=k: poner(k, en if k == tipo_actual else SUGERIDO[k]))
+        poner(tipo_actual, en)
+
+        nota = QLabel("Cambiar el tipo, el tamaño de trabajo o el del modelo empieza el entrenamiento de cero. "
+                      "El modelo anterior no se borra: se guarda en «modelo-anterior-…» dentro del proyecto.")
+        nota.setWordWrap(True)
+        f.addRow(nota)
         bb = QDialogButtonBox(QDialogButtonBox.Save | QDialogButtonBox.Cancel)
         bb.button(QDialogButtonBox.Save).setText("Guardar")
         bb.button(QDialogButtonBox.Cancel).setText("Cancelar")
@@ -292,14 +338,31 @@ class Ventana(QMainWindow):
         f.addRow(bb)
         if d.exec() != QDialog.Accepted:
             return
-        cambio_lado = lado.currentData() != int(en.get("lado", 768))
-        self.p.entreno = {"lado": lado.currentData(), "vueltas": vueltas.value(), "lote": lote.value(),
-                          "base": base.currentData()}
+        nuevo = {"tipo": d.tipo, "lado": lado.currentData(), "vueltas": vueltas.value(), "lote": lote.value(),
+                 "base": base.currentData()}
+        cambio_lado = nuevo["lado"] != int(en.get("lado", 768))
+        de_cero = cambio_lado or nuevo["tipo"] != tipo_actual or nuevo["base"] != int(en.get("base", 24))
+        if de_cero:
+            self._guardar_modelo_anterior()
+        self.p.entreno = nuevo
         self._guardar()
         log(f"ajustes de entrenamiento: {self.p.entreno}")
         if cambio_lado:
             self.pasos[0].recargar()
-        self.pasos[2].set_proyecto(self.p)
+        for paso in self.pasos[1:4]:
+            if hasattr(paso, "set_proyecto") and paso is not self.pasos[1]:
+                paso.set_proyecto(self.p)
+        self.pasos[4].actualizar()
+        self.ir_a(self.pila.currentIndex() + 1, guardar=False)
+
+    def _guardar_modelo_anterior(self):
+        """El entrenamiento empieza de cero, pero nada se borra: la carpeta modelo/ se renombra."""
+        import time
+        actual = self.p.ruta / "modelo"
+        if actual.exists() and any(actual.iterdir()):
+            destino = self.p.ruta / time.strftime("modelo-anterior-%Y%m%d-%H%M%S")
+            actual.rename(destino)
+            log(f"modelo anterior guardado en {destino}")
 
     def _exportar_pt(self):
         from PySide6.QtWidgets import QFileDialog

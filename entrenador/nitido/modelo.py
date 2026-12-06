@@ -57,6 +57,72 @@ class MiEdicion(nn.Module):
         return self.salida(y)
 
 
+class Transformacion(nn.Module):
+    """Generador «pix2pix» para cambiar contenido (por ejemplo, la ropa), entrenado desde cero.
+    Más hondo y ancho que MiEdicion (baja hasta 1/16 del tamaño) para poder dibujar formas nuevas.
+    Mismas reglas para la NPU: convoluciones, ReLU, cambio de tamaño bilineal ×2, concatenar, sumar y
+    promedio global; sin InstanceNorm. Entrega la diferencia sobre la foto, así lo que no cambia se queda."""
+
+    def __init__(self, base=32):
+        super().__init__()
+        c = [base, base * 2, base * 4, base * 8, base * 8]
+        self.base = base
+        self.e1 = _bloque(4, c[0])
+        self.d1, self.e2 = _bajar(c[0], c[1]), _bloque(c[1], c[1])
+        self.d2, self.e3 = _bajar(c[1], c[2]), _bloque(c[2], c[2])
+        self.d3, self.e4 = _bajar(c[2], c[3]), _bloque(c[3], c[3])
+        self.d4, self.e5 = _bajar(c[3], c[4]), _bloque(c[4], c[4])
+        self.global_ = nn.Sequential(nn.Conv2d(c[4], c[4], 1), nn.ReLU(inplace=True))
+        self.u4 = _bloque(c[4] + c[3], c[3])
+        self.u3 = _bloque(c[3] + c[2], c[2])
+        self.u2 = _bloque(c[2] + c[1], c[1])
+        self.u1 = _bloque(c[1] + c[0], c[0])
+        self.salida = nn.Conv2d(c[0], 3, 1)
+        nn.init.normal_(self.salida.weight, std=1e-3)
+        nn.init.zeros_(self.salida.bias)
+
+    def forward(self, x):
+        s = MiEdicion._subir
+        f1 = self.e1(x)
+        f2 = self.e2(self.d1(f1))
+        f3 = self.e3(self.d2(f2))
+        f4 = self.e4(self.d3(f3))
+        f5 = self.e5(self.d4(f4))
+        f5 = f5 + self.global_(F.adaptive_avg_pool2d(f5, 1))
+        y = self.u4(torch.cat([s(f5, f4), f4], 1))
+        y = self.u3(torch.cat([s(y, f3), f3], 1))
+        y = self.u2(torch.cat([s(y, f2), f2], 1))
+        y = self.u1(torch.cat([s(y, f1), f1], 1))
+        return self.salida(y)
+
+
+class Juez(nn.Module):
+    """Discriminador PatchGAN: mira la foto por partes (de ~70 px) y dice si cada parte parece un «después»
+    real. Solo existe durante el entrenamiento en la PC; nunca va al teléfono."""
+
+    def __init__(self, base=48):
+        super().__init__()
+        sn = nn.utils.spectral_norm  # mantiene al juez estable con pocos datos
+        c = [base, base * 2, base * 4, base * 8]
+        self.red = nn.Sequential(
+            sn(nn.Conv2d(7, c[0], 4, 2, 1)), nn.LeakyReLU(0.2, True),
+            sn(nn.Conv2d(c[0], c[1], 4, 2, 1)), nn.LeakyReLU(0.2, True),
+            sn(nn.Conv2d(c[1], c[2], 4, 2, 1)), nn.LeakyReLU(0.2, True),
+            sn(nn.Conv2d(c[2], c[3], 4, 1, 1)), nn.LeakyReLU(0.2, True),
+            sn(nn.Conv2d(c[3], 1, 4, 1, 1)))
+
+    def forward(self, antes_y_mascara, despues):
+        return self.red(torch.cat([antes_y_mascara, despues], 1))
+
+
+TIPOS = {"color": MiEdicion, "transformacion": Transformacion}
+
+
+def crear(tipo="color", base=None):
+    clase = TIPOS[tipo]
+    return clase(base) if base else clase()
+
+
 def aplicar_correccion(x, correccion):
     """La foto (canales 0–2 de la entrada) más la corrección, dentro de 0–1."""
     return (x[:, :3] + correccion).clamp(0, 1)
@@ -66,8 +132,12 @@ def parametros(m):
     return sum(p.numel() for p in m.parameters())
 
 
+def tipo_de(modelo):
+    return "transformacion" if isinstance(modelo, Transformacion) else "color"
+
+
 def guardar(ruta, modelo, extra=None):
-    datos = {"base": modelo.base, "estado": modelo.state_dict()}
+    datos = {"tipo": tipo_de(modelo), "base": modelo.base, "estado": modelo.state_dict()}
     if extra:
         datos.update(extra)
     tmp = str(ruta) + ".tmp"
@@ -78,6 +148,6 @@ def guardar(ruta, modelo, extra=None):
 
 def cargar(ruta, dispositivo="cpu"):
     datos = torch.load(ruta, map_location=dispositivo, weights_only=True)
-    m = MiEdicion(base=int(datos.get("base", 24)))
+    m = crear(datos.get("tipo", "color"), int(datos.get("base", 24)))
     m.load_state_dict(datos["estado"])
     return m.to(dispositivo).eval(), datos

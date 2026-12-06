@@ -181,6 +181,45 @@ def correr(avisar=lambda tipo, datos: None, con_sdk=True, vueltas=120):
     if pr.paso("Entrenamiento (proceso aparte, lote automático, pausa y reanudar)", entrenar) == "falla":
         return _terminar(pr, tmp, avisar)
 
+    # 5b · transformación (pix2pix) con el dataset inventado de cambio de ropa
+    def transformacion():
+        from . import entrenar as E, parejas as PJ, preparar as P, sintetico
+        datos_r = tmp / "ropa"
+        sintetico.crear(datos_r, n=16, tipo="ropa", semilla=11)
+        pares_r, _, _ = PJ.emparejar(datos_r / "antes", datos_r / "despues", 85)
+        proy_r = tmp / "proyecto_ropa"
+        P.preparar_todo(proy_r, [(x["nombre"], str(x["antes"]), str(x["despues"])) for x in pares_r], 256)
+        usar_cpu = not (datos.get("gpu") or {}).get("disponible")
+        n_vueltas = 25 if usar_cpu else 80
+        ctx = mp.get_context("spawn")
+        q, o = ctx.Queue(), ctx.Queue()
+        p = ctx.Process(target=E.proceso, args=(str(proy_r), {"tipo": "transformacion", "lado": 256, "vueltas": n_vueltas,
+                                                               "lote": 4, "base": 16, "usar_cpu": usar_cpu}, q, o))
+        p.start()
+        hist, fin, t0 = [], None, time.time()
+        while True:
+            try:
+                m = q.get(timeout=1800)
+            except queue.Empty:
+                p.terminate()
+                return "falla", "el entrenamiento de transformación no respondió en 30 minutos"
+            if m["tipo"] == "log":
+                log("  " + m["texto"])
+            elif m["tipo"] == "vuelta":
+                hist = m["historial"]
+            elif m["tipo"] in ("fin", "error"):
+                fin = m
+                break
+        p.join(30)
+        if fin["tipo"] == "error":
+            return "falla", fin["texto"] + "\n" + fin.get("detalle", "")
+        mejor = max(hist) if hist else float("nan")
+        txt = f"{'procesador' if usar_cpu else 'tarjeta'} · vestido rojo → ropa deportiva con franjas · {len(hist)} " \
+              f"vueltas · parecido: " + " → ".join(f"{v:.0f} %" for v in hist[:: max(1, len(hist) // 6)]) + \
+              f" · mejor {mejor:.1f} % · {(time.time() - t0) / max(1, len(hist)):.1f} s por vuelta (13 pares, 256×256)"
+        return ("ok" if mejor >= 25 else "aviso"), txt + ("" if mejor >= 25 else " · aprendió poco")
+    pr.paso("Entrenamiento de transformación (cambio de ropa, con juez)", transformacion)
+
     # 6 · aplicar a una foto nueva
     def aplicar():
         import numpy as np
@@ -280,11 +319,45 @@ def correr(avisar=lambda tipo, datos: None, con_sdk=True, vueltas=120):
                     continue
             else:
                 res.append(f"{lado}: no cabe ni con lote 1")
+        # transformación: generador (32) + juez, como en el entrenamiento real
+        del net, opt
+        g, j = M.Transformacion(32).cuda(), M.Juez().cuda()
+        og, oj = torch.optim.Adam(g.parameters()), torch.optim.Adam(j.parameters())
+        for lado in (512, 768):
+            for lote in (2, 1):
+                torch.cuda.empty_cache()
+                torch.cuda.reset_peak_memory_stats()
+                try:
+                    x = torch.rand(lote, 4, lado, lado, device="cuda")
+                    y = torch.rand(lote, 3, lado, lado, device="cuda")
+                    t0 = time.time()
+                    for _ in range(3):
+                        with torch.autocast("cuda", dtype=torch.float16):
+                            pred = x[:, :3] + g(x).float()
+                            lg = (pred - y).abs().mean() + 0.02 * ((j(x, pred).float() - 1) ** 2).mean()
+                        og.zero_grad()
+                        lg.backward()
+                        og.step()
+                        with torch.autocast("cuda", dtype=torch.float16):
+                            lj = ((j(x, y).float() - 1) ** 2).mean() + (j(x, pred.detach()).float() ** 2).mean()
+                        oj.zero_grad()
+                        lj.backward()
+                        oj.step()
+                    torch.cuda.synchronize()
+                    s = (time.time() - t0) / 3 / lote
+                    res.append(f"transformación {lado}: lote {lote} cabe "
+                               f"({torch.cuda.max_memory_allocated() / 1e9:.1f} GB, {s:.2f} s por ejemplo)")
+                    medidas[f"transformacion:{lado}"] = {"lote": lote, "s_ejemplo": round(s, 3)}
+                    break
+                except torch.cuda.OutOfMemoryError:
+                    continue
+            else:
+                res.append(f"transformación {lado}: no cabe ni con lote 1")
         cfg = rutas.leer_config()
         cfg["rendimiento"] = medidas  # para estimar cuánto tarda un entrenamiento antes de iniciarlo
         rutas.guardar_config(cfg)
         return "ok", " · ".join(res)
-    pr.paso("Rendimiento de la tarjeta (512, 768, 1024)", rendimiento)
+    pr.paso("Rendimiento de la tarjeta (tono y color, y transformación)", rendimiento)
 
     return _terminar(pr, tmp, avisar)
 

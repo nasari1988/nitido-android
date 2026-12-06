@@ -88,6 +88,7 @@ class Paso3(QWidget):
         v.setContentsMargins(0, 0, 0, 0)
         v.setSpacing(18)
         cab, der = encabezado(3, "Entrenar «Mi edición»")
+        self.titulo = cab.titulo
         self.b_iniciar = con_clase(QPushButton("Iniciar"), "pri")
         self.b_pausar = QPushButton("Pausar")
         self.b_reanudar = QPushButton("Reanudar")
@@ -168,6 +169,8 @@ class Paso3(QWidget):
     # ---------- proyecto ----------
     def set_proyecto(self, p):
         self.p = p
+        tipo = p.entreno.get("tipo", "color")
+        self.titulo.setText("Entrenar «Mi edición» · " + ("transformación" if tipo == "transformacion" else "tono y color"))
         self._cargar_historial()
         self._botones()
         self.mostrar_estimado()
@@ -188,6 +191,11 @@ class Paso3(QWidget):
         if cfg.get("usar_cpu") or not med:
             return None
         lado = int(self.p.entreno.get("lado", 768))
+        tipo = self.p.entreno.get("tipo", "color")
+        # medidas de la autoprueba: «512» (tono y color) o «transformacion:512»
+        med = {k.split(":")[-1]: v for k, v in med.items() if (":" in k) == (tipo == "transformacion")}
+        if not med:
+            return None
         if str(lado) in med:
             s = med[str(lado)]["s_ejemplo"]
         else:  # escala por área desde la medida más cercana

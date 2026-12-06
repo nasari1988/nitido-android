@@ -29,7 +29,8 @@ class Proyecto:
     carpeta_despues: str = ""
     carpeta_prueba: str = ""
     aumentos: dict = field(default_factory=lambda: {"espejo": True, "giros": True})
-    entreno: dict = field(default_factory=lambda: {"lado": 768, "vueltas": 80, "lote": 4, "base": 24})
+    entreno: dict = field(default_factory=lambda: {"tipo": "transformacion", "lado": 512, "vueltas": 200, "lote": 2,
+                                                   "base": 32})
     parejas: dict = field(default_factory=dict)  # «antes» → «después» elegido a mano
     similitud_min: int = 85  # para emparejar por contenido cuando los nombres no coinciden
     paso: int = 1

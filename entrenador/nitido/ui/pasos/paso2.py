@@ -104,6 +104,14 @@ class Paso2(QWidget):
             cb.blockSignals(True)
             cb.setChecked(bool(p.aumentos.get(k, True)))
             cb.blockSignals(False)
+        transf = p.entreno.get("tipo", "color") == "transformacion"
+        self.c_giros.setEnabled(not transf)
+        if transf:
+            self.c_giros.blockSignals(True)
+            self.c_giros.setChecked(False)
+            self.c_giros.blockSignals(False)
+        self.c_giros.setText("Giros de 90°" + ("   (desactivado en Transformación: pondría a las personas de lado)"
+                                                if transf else ""))
         self.base = None
         if primera:
             self.i_orig.quitar("Cargando…")

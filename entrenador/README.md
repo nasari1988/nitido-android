@@ -33,7 +33,10 @@ una foto nueva, la conversión, el envío por Wi-Fi y cuánto aguanta tu tarjeta
    edición), rellena a cuadrado repitiendo la orilla y reduce sin deformar. Lo que no se puede alinear
    se aparta; nada se borra.
 2. **Aumentos**: espejo y giros de 90° (8 variantes por par; cada vuelta usa una al azar). Nunca recortes ni cambios de color. Tamaño de trabajo inicial: 768×768.
-3. **Entrenar**: U-Net chica (solo operaciones que la NPU hace bien) en un proceso aparte; el lote baja
+3. **Tipo de modelo** (Entrenamiento › Ajustes avanzados): «Transformación» (pix2pix propio con juez,
+   para cambiar contenido como la ropa; 512×512, solo espejo) o «Tono y color» (U-Net chica que solo
+   corrige color y tono). Cambiar de tipo empieza de cero y guarda el modelo anterior en `modelo-anterior-…`.
+   **Entrenar**: U-Net chica (solo operaciones que la NPU hace bien) en un proceso aparte; el lote baja
    solo si se llena la memoria; pausar guarda y se puede reanudar después; se guarda la mejor vuelta.
    «Parecido» = cuánto de tu edición reproduce en pares que no vio (0 % nada, 100 % igual a ti).
 4. **Probar**: aplica la mejor vuelta a una carpeta; la corrección se calcula reducida y se suma a la foto

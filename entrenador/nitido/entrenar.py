@@ -16,7 +16,11 @@ from pathlib import Path
 import numpy as np
 from PIL import Image
 
-AJUSTES_BASE = {"lado": 768, "vueltas": 80, "lote": 4, "base": 24, "lr": 5e-4, "recorte": 0.5, "espejo": True, "giros": True,
+# «Transformación» (pix2pix): generador más grande + juez; tasa más baja y solo espejo (girar personas confunde)
+AJUSTES_TIPO = {"color": {},
+                "transformacion": {"lado": 512, "vueltas": 200, "lote": 2, "base": 32, "lr": 2e-4, "lr_juez": 2e-4,
+                                   "peso_juez": 0.02, "calentamiento": 0.1}}
+AJUSTES_BASE = {"tipo": "color", "lado": 768, "vueltas": 80, "lote": 4, "base": 24, "lr": 5e-4, "recorte": 0.5, "espejo": True, "giros": True,
                 "usar_cpu": False, "semilla": 7}
 
 
@@ -78,7 +82,12 @@ def parecido(pred, antes, despues, m):
 def proceso(carpeta_proyecto, ajustes, salida, ordenes, reanudar=False):
     """Punto de entrada del proceso hijo."""
     try:
-        _entrenar(Path(carpeta_proyecto), dict(AJUSTES_BASE, **ajustes), salida, ordenes, reanudar)
+        tipo = ajustes.get("tipo", "color")
+        aj = dict(AJUSTES_BASE, **AJUSTES_TIPO.get(tipo, {}))
+        aj.update(ajustes)
+        if tipo == "transformacion":
+            aj["giros"] = False
+        _entrenar(Path(carpeta_proyecto), aj, salida, ordenes, reanudar)
     except Exception as e:  # noqa: BLE001
         salida.put({"tipo": "error", "texto": f"{e.__class__.__name__}: {e}", "detalle": traceback.format_exc()})
 
@@ -111,14 +120,31 @@ def _entrenar(carpeta, aj, salida, ordenes, reanudar):
 
     dir_modelo = carpeta / "modelo"
     dir_modelo.mkdir(exist_ok=True)
-    net = M.MiEdicion(base=aj["base"]).to(disp)
-    opt = torch.optim.Adam(net.parameters(), lr=aj["lr"])
+    gan = aj["tipo"] == "transformacion"
+    net = M.crear(aj["tipo"], aj["base"]).to(disp)
+    opt = torch.optim.Adam(net.parameters(), lr=aj["lr"], betas=(0.5, 0.999) if gan else (0.9, 0.999))
     escala = torch.amp.GradScaler("cuda", enabled=cuda)
+    juez = opt_j = escala_j = None
+    if gan:
+        juez = M.Juez().to(disp)
+        opt_j = torch.optim.Adam(juez.parameters(), lr=aj["lr_juez"], betas=(0.5, 0.999))
+        escala_j = torch.amp.GradScaler("cuda", enabled=cuda)
+        # primero sin juez: el generador aprende a acercarse a tu «después»; el juez entra después de al menos
+        # 150 pasos de aprendizaje (con pocos pares por vuelta, contarlo en vueltas lo hacía entrar demasiado pronto)
+        pasos_vuelta = math.ceil(len(entreno) / min(aj["lote"], len(entreno)))
+        vueltas_sin_juez = max(3, int(aj["vueltas"] * aj["calentamiento"]), math.ceil(150 / pasos_vuelta))
+        log(f"modelo de transformación: {M.parametros(net) / 1e6:.1f} M parámetros · juez desde la vuelta "
+            f"{vueltas_sin_juez + 1}" + ("" if vueltas_sin_juez < aj["vueltas"] else " (no llega: pocas vueltas)"))
     vuelta0, mejor, historial, lote = 0, float("-inf"), [], aj["lote"]
     ultima = dir_modelo / "ultima.pt"
     if reanudar and ultima.exists():
         datos = torch.load(ultima, map_location=disp, weights_only=True)
+        if datos.get("tipo", "color") != aj["tipo"]:
+            raise RuntimeError("el entrenamiento guardado es de otro tipo de modelo; usa «Iniciar» para empezar de cero")
         net.load_state_dict(datos["estado"])
+        if gan and "juez" in datos:
+            juez.load_state_dict(datos["juez"])
+            opt_j.load_state_dict(datos["opt_juez"])
         opt.load_state_dict(datos["opt"])
         if "escala" in datos and cuda:
             escala.load_state_dict(datos["escala"])
@@ -144,8 +170,11 @@ def _entrenar(carpeta, aj, salida, ordenes, reanudar):
         return cargadores[n]
 
     def guardar_ultima(v):
-        M.guardar(ultima, net, {"opt": opt.state_dict(), "escala": escala.state_dict(), "vuelta": v,
-                                "mejor": mejor, "historial": historial, "lote": lote, "lado": aj["lado"]})
+        extra = {"opt": opt.state_dict(), "escala": escala.state_dict(), "vuelta": v,
+                 "mejor": mejor, "historial": historial, "lote": lote, "lado": aj["lado"]}
+        if gan:
+            extra.update(juez=juez.state_dict(), opt_juez=opt_j.state_dict())
+        M.guardar(ultima, net, extra)
 
     def revisar_ordenes(v):
         """True = seguir; False = detener. Pausar guarda y espera."""
@@ -174,6 +203,9 @@ def _entrenar(carpeta, aj, salida, ordenes, reanudar):
     v = vuelta0
     while v < aj["vueltas"]:
         net.train()
+        con_juez = gan and v >= vueltas_sin_juez
+        if gan and v == vueltas_sin_juez and v > vuelta0:
+            log("entra el juez: ahora también aprende a dibujar texturas creíbles")
         n_batches = math.ceil(len(ds) / min(lote, len(ds)))
         try:
             for b, t in enumerate(cargador(lote)):
@@ -195,7 +227,13 @@ def _entrenar(carpeta, aj, salida, ordenes, reanudar):
                     # L1 + MSE: el MSE saca al modelo de «no cambiar nada» mucho más rápido que L1 solo
                     pred = x[:, :3] + net(x).float()
                     err, n = (pred - objetivo) * m, (m.sum() * 3).clamp(min=1)
-                    perdida = err.abs().sum() / n + 10 * (err ** 2).sum() / n
+                    # con juez, poco MSE: mucho empuja hacia un «promedio» borroso, pero algo evita volver a
+                    # atorarse en «no cambiar nada»
+                    perdida = err.abs().sum() / n + (2 if con_juez else 10) * (err ** 2).sum() / n
+                    if con_juez:
+                        # en el relleno, la foto falsa lleva lo mismo que la real: el juez solo juzga la foto
+                        falsa = pred * m + objetivo * (1 - m)
+                        perdida = perdida + aj["peso_juez"] * ((juez(x, falsa).float() - 1) ** 2).mean()
                 opt.zero_grad(set_to_none=True)
                 escala.scale(perdida).backward()
                 # recortar el tamaño de cada ajuste evita que el modelo «se apague» de golpe a mitad del entrenamiento
@@ -203,6 +241,17 @@ def _entrenar(carpeta, aj, salida, ordenes, reanudar):
                 torch.nn.utils.clip_grad_norm_(net.parameters(), aj["recorte"])
                 escala.step(opt)
                 escala.update()
+                if con_juez:  # el juez aprende después del generador (si no, se cruzan los cálculos)
+                    with torch.autocast("cuda", dtype=torch.float16, enabled=cuda):
+                        real = juez(x, objetivo).float()
+                        falso = juez(x, falsa.detach()).float()
+                        perdida_j = 0.5 * (((real - 1) ** 2).mean() + (falso ** 2).mean())
+                    opt_j.zero_grad(set_to_none=True)
+                    escala_j.scale(perdida_j).backward()
+                    escala_j.step(opt_j)
+                    escala_j.update()
+                    for prm in juez.parameters():
+                        prm.grad = None
                 hechos = (v - vuelta0) * n_batches + b + 1
                 total = (aj["vueltas"] - vuelta0) * n_batches
                 eta = (time.time() - t_inicio) / hechos * (total - hechos)
