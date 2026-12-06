@@ -135,11 +135,13 @@ def correr(avisar=lambda tipo, datos: None, con_sdk=True, vueltas=120):
         q, o = ctx.Queue(), ctx.Queue()
         usar_cpu = not (datos.get("gpu") or {}).get("disponible")
         os.environ["NITIDO_FORZAR_OOM"] = "1"
+        os.environ["NITIDO_FORZAR_NAN"] = "1"
         p = ctx.Process(target=E.proceso, args=(str(proy), {"lado": 256, "vueltas": vueltas, "lote": 4, "base": 16,
                                                              "usar_cpu": usar_cpu}, q, o))
         p.start()
         os.environ.pop("NITIDO_FORZAR_OOM", None)
-        vio_oom = pausado = reanudado = False
+        os.environ.pop("NITIDO_FORZAR_NAN", None)
+        vio_oom = pausado = reanudado = vio_fp32 = False
         fin, hist, t0 = None, [], time.time()
         while True:
             try:
@@ -151,6 +153,7 @@ def correr(avisar=lambda tipo, datos: None, con_sdk=True, vueltas=120):
                 vio_oom = True
             elif m["tipo"] == "log":
                 log("  " + m["texto"])
+                vio_fp32 = vio_fp32 or "precisión completa" in m["texto"]
             elif m["tipo"] == "vuelta":
                 hist = m["historial"]
                 if m["vuelta"] == 2 and not pausado:
@@ -171,7 +174,8 @@ def correr(avisar=lambda tipo, datos: None, con_sdk=True, vueltas=120):
         problemas = [t for c, t in ((vio_oom, "no bajó el lote ante memoria llena"), (pausado, "no pausó"),
                                     (reanudado, "no reanudó"),
                                     ((proy / "modelo" / "mejor.pt").exists(), "no guardó mejor.pt"),
-                                    (len(hist) == vueltas, f"hizo {len(hist)} de {vueltas} vueltas")) if not c]
+                                    (len(hist) == vueltas, f"hizo {len(hist)} de {vueltas} vueltas"),
+                                    (vio_fp32 or usar_cpu, "no pasó a FP32 ante valores inválidos")) if not c]
         txt = f"{'procesador' if usar_cpu else 'tarjeta'} · {len(hist)} vueltas · parecido: " + \
               " → ".join(f"{v:.0f} %" for v in hist[:: max(1, len(hist) // 6)]) + f" · mejor {mejor:.1f} % · " \
               f"{datos['seg_vuelta']:.1f} s por vuelta (10 pares, 256×256)"
@@ -331,14 +335,14 @@ def correr(avisar=lambda tipo, datos: None, con_sdk=True, vueltas=120):
                     x = torch.rand(lote, 4, lado, lado, device="cuda")
                     y = torch.rand(lote, 3, lado, lado, device="cuda")
                     t0 = time.time()
-                    for _ in range(3):
-                        with torch.autocast("cuda", dtype=torch.float16):
+                    for _ in range(3):  # en FP32, como el entrenamiento real de transformación
+                        if True:
                             pred = x[:, :3] + g(x).float()
                             lg = (pred - y).abs().mean() + 0.02 * ((j(x, pred).float() - 1) ** 2).mean()
                         og.zero_grad()
                         lg.backward()
                         og.step()
-                        with torch.autocast("cuda", dtype=torch.float16):
+                        if True:
                             lj = ((j(x, y).float() - 1) ** 2).mean() + (j(x, pred.detach()).float() ** 2).mean()
                         oj.zero_grad()
                         lj.backward()

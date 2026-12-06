@@ -19,8 +19,11 @@ from PIL import Image
 # «Transformación» (pix2pix): generador más grande + juez; tasa más baja y solo espejo (girar personas confunde)
 AJUSTES_TIPO = {"color": {},
                 "transformacion": {"lado": 512, "vueltas": 200, "lote": 2, "base": 32, "lr": 2e-4, "lr_juez": 2e-4,
-                                   "peso_juez": 0.02, "calentamiento": 0.1}}
-AJUSTES_BASE = {"tipo": "color", "lado": 768, "vueltas": 80, "lote": 4, "base": 24, "lr": 5e-4, "recorte": 0.5, "espejo": True, "giros": True,
+                                   "peso_juez": 0.02, "calentamiento": 0.1,
+                                   # FP32: en la GTX 1650 (sin núcleos tensor) FP16 casi no acelera y aquí
+                                   # producía valores inválidos (nan)
+                                   "fp16": False}}
+AJUSTES_BASE = {"tipo": "color", "fp16": True, "lado": 768, "vueltas": 80, "lote": 4, "base": 24, "lr": 5e-4, "recorte": 0.5, "espejo": True, "giros": True,
                 "usar_cpu": False, "semilla": 7}
 
 
@@ -121,14 +124,15 @@ def _entrenar(carpeta, aj, salida, ordenes, reanudar):
     dir_modelo = carpeta / "modelo"
     dir_modelo.mkdir(exist_ok=True)
     gan = aj["tipo"] == "transformacion"
+    amp = {"si": cuda and bool(aj["fp16"])}  # media precisión; se apaga sola si aparecen valores inválidos
     net = M.crear(aj["tipo"], aj["base"]).to(disp)
     opt = torch.optim.Adam(net.parameters(), lr=aj["lr"], betas=(0.5, 0.999) if gan else (0.9, 0.999))
-    escala = torch.amp.GradScaler("cuda", enabled=cuda)
+    escala = torch.amp.GradScaler("cuda", enabled=amp["si"])
     juez = opt_j = escala_j = None
     if gan:
         juez = M.Juez().to(disp)
         opt_j = torch.optim.Adam(juez.parameters(), lr=aj["lr_juez"], betas=(0.5, 0.999))
-        escala_j = torch.amp.GradScaler("cuda", enabled=cuda)
+        escala_j = torch.amp.GradScaler("cuda", enabled=amp["si"])
         # primero sin juez: el generador aprende a acercarse a tu «después»; el juez entra después de al menos
         # 150 pasos de aprendizaje (con pocos pares por vuelta, contarlo en vueltas lo hacía entrar demasiado pronto)
         pasos_vuelta = math.ceil(len(entreno) / min(aj["lote"], len(entreno)))
@@ -146,11 +150,20 @@ def _entrenar(carpeta, aj, salida, ordenes, reanudar):
             juez.load_state_dict(datos["juez"])
             opt_j.load_state_dict(datos["opt_juez"])
         opt.load_state_dict(datos["opt"])
-        if "escala" in datos and cuda:
+        if "escala" in datos and amp["si"] and datos["escala"]:
             escala.load_state_dict(datos["escala"])
         vuelta0, mejor, historial = datos["vuelta"] + 1, datos["mejor"], list(datos["historial"])
         lote = datos.get("lote", lote)
-        log(f"reanudando desde la vuelta {vuelta0} (mejor hasta ahora: {mejor:.2f} %)")
+        if not all(torch.isfinite(q).all() for q in net.parameters()):
+            log("la vuelta guardada tiene valores inválidos (nan): empiezo de cero en precisión completa")
+            net.load_state_dict(M.crear(aj["tipo"], aj["base"]).state_dict())
+            opt.state.clear()
+            vuelta0, mejor, historial = 0, float("-inf"), []
+            if gan:
+                juez.load_state_dict(M.Juez().to(disp).state_dict())
+                opt_j.state.clear()
+        else:
+            log(f"reanudando desde la vuelta {vuelta0} (mejor hasta ahora: {mejor:.2f} %)")
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(1, aj["vueltas"]), eta_min=aj["lr"] * 0.05)
     for _ in range(vuelta0):
         sched.step()
@@ -158,6 +171,8 @@ def _entrenar(carpeta, aj, salida, ordenes, reanudar):
     ds = _Pares(carpeta / "preparados", entreno, aj["espejo"], aj["giros"], True)
     ds_prueba = _Pares(carpeta / "preparados", prueba, False, False, False)
     forzar_oom = os.environ.get("NITIDO_FORZAR_OOM") == "1"
+    # prueba: los primeros 10 pasos dan nan (solo con media precisión) para comprobar el cambio a FP32
+    forzar_nan = 10 if (os.environ.get("NITIDO_FORZAR_NAN") == "1" and amp["si"]) else 0
 
     cargadores = {}
 
@@ -198,6 +213,18 @@ def _entrenar(carpeta, aj, salida, ordenes, reanudar):
                     return False
         return True
 
+    def a_fp32():
+        nonlocal escala, escala_j
+        amp["si"] = False
+        escala = torch.amp.GradScaler("cuda", enabled=False)
+        if gan:
+            escala_j = torch.amp.GradScaler("cuda", enabled=False)
+        log("cambio a precisión completa (FP32): la media precisión daba valores inválidos")
+
+    def modelo_valido():
+        return all(torch.isfinite(q).all() for q in net.parameters())
+
+    invalidos = 0
     salida.put({"tipo": "estado", "estado": "entrenando"})
     t_inicio = time.time()
     v = vuelta0
@@ -222,7 +249,7 @@ def _entrenar(carpeta, aj, salida, ordenes, reanudar):
                 if forzar_oom and not cuda:
                     forzar_oom = False
                     raise MemoryError("prueba: memoria llena (simulada)")
-                with torch.autocast("cuda", dtype=torch.float16, enabled=cuda):
+                with torch.autocast("cuda", dtype=torch.float16, enabled=amp["si"]):
                     # sin recortar a 0–1 aquí: el recorte frena el aprendizaje (solo se recorta al aplicar)
                     # L1 + MSE: el MSE saca al modelo de «no cambiar nada» mucho más rápido que L1 solo
                     pred = x[:, :3] + net(x).float()
@@ -234,6 +261,23 @@ def _entrenar(carpeta, aj, salida, ordenes, reanudar):
                         # en el relleno, la foto falsa lleva lo mismo que la real: el juez solo juzga la foto
                         falsa = pred * m + objetivo * (1 - m)
                         perdida = perdida + aj["peso_juez"] * ((juez(x, falsa).float() - 1) ** 2).mean()
+                if forzar_nan:
+                    forzar_nan -= 1
+                    perdida = perdida * float("nan")
+                if not torch.isfinite(perdida):
+                    invalidos += 1
+                    opt.zero_grad(set_to_none=True)
+                    if invalidos == 1:
+                        log("paso con valores inválidos (nan): se salta sin tocar el modelo")
+                    if invalidos >= 10:
+                        if amp["si"]:
+                            a_fp32()
+                            invalidos = 0
+                        else:
+                            raise RuntimeError("el entrenamiento da valores inválidos incluso en precisión completa; "
+                                               "prueba un tamaño de modelo más chico en Ajustes avanzados")
+                    continue
+                invalidos = 0
                 opt.zero_grad(set_to_none=True)
                 escala.scale(perdida).backward()
                 # recortar el tamaño de cada ajuste evita que el modelo «se apague» de golpe a mitad del entrenamiento
@@ -242,7 +286,7 @@ def _entrenar(carpeta, aj, salida, ordenes, reanudar):
                 escala.step(opt)
                 escala.update()
                 if con_juez:  # el juez aprende después del generador (si no, se cruzan los cálculos)
-                    with torch.autocast("cuda", dtype=torch.float16, enabled=cuda):
+                    with torch.autocast("cuda", dtype=torch.float16, enabled=amp["si"]):
                         real = juez(x, objetivo).float()
                         falso = juez(x, falsa.detach()).float()
                         perdida_j = 0.5 * (((real - 1) ** 2).mean() + (falso ** 2).mean())
@@ -267,10 +311,26 @@ def _entrenar(carpeta, aj, salida, ordenes, reanudar):
             salida.put({"tipo": "lote", "lote": lote})
             continue
 
+        if not modelo_valido():
+            log("el modelo quedó con valores inválidos en esta vuelta: vuelvo a la última vuelta buena")
+            if amp["si"]:
+                a_fp32()
+            datos = torch.load(ultima, map_location=disp, weights_only=True) if ultima.exists() else None
+            if datos and all(torch.isfinite(q).all() for q in datos["estado"].values() if q.is_floating_point()):
+                net.load_state_dict(datos["estado"])
+                opt.load_state_dict(datos["opt"])
+                if gan and "juez" in datos:
+                    juez.load_state_dict(datos["juez"])
+                    opt_j.load_state_dict(datos["opt_juez"])
+            else:  # no hay vuelta buena guardada: empieza otra vez desde cero
+                net.load_state_dict(M.crear(aj["tipo"], aj["base"]).state_dict())
+                opt.state.clear()
+            continue
+
         # medir el parecido con los pares reservados
         net.eval()
         vals, ejemplo = [], None
-        with torch.no_grad(), torch.autocast("cuda", dtype=torch.float16, enabled=cuda):
+        with torch.no_grad(), torch.autocast("cuda", dtype=torch.float16, enabled=amp["si"]):
             for i in range(len(ds_prueba)):
                 t = ds_prueba[i][None].to(disp)
                 x, objetivo, m = torch.cat([t[:, :3], t[:, 6:7]], 1), t[:, 3:6], t[:, 6:7]
@@ -280,6 +340,7 @@ def _entrenar(carpeta, aj, salida, ordenes, reanudar):
                     vals.append(p_i)
                 if ejemplo is None:
                     ejemplo = (x[0, :3].float(), objetivo[0], pred[0])
+        vals = [q for q in vals if math.isfinite(q)]
         p = float(np.mean(vals)) if vals else 0.0
         historial.append(round(p, 3))
         es_mejor = p > mejor
