@@ -5,11 +5,11 @@ from pathlib import Path
 from PySide6.QtCore import QSize, Qt, QThread, Signal
 from PySide6.QtGui import QColor, QIcon, QImage, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import (QFileDialog, QGridLayout, QHBoxLayout, QLabel, QListView, QListWidget,
-                               QListWidgetItem, QMessageBox, QPushButton, QSlider, QStackedWidget, QVBoxLayout, QWidget)
+                               QListWidgetItem, QPushButton, QSlider, QStackedWidget, QVBoxLayout, QWidget)
 
 from ... import fotos, rutas
 from ...registro import log
-from ..comunes import Imagen, Segmentado, caja_tarjeta, con_pie, encabezado, transparente
+from ..comunes import aviso, mensaje, Imagen, Segmentado, caja_tarjeta, con_pie, encabezado, transparente
 from ..estilo import con_clase, etiqueta
 
 MINI = QSize(110, 74)
@@ -226,8 +226,8 @@ class Paso4(QWidget):
 
     def modelo_cambio(self):
         """La mejor vuelta cambió: se vuelve a cargar al pedir la siguiente foto."""
-        if self.aplicador and self.aplicador.isRunning():
-            self.aplicador.wait(10000)
+        if self.aplicador is not None:
+            self.aplicador.wait()  # sin límite: soltarlo mientras corre cierra la app
         self.aplicador = None
         if self.hay_modelo():
             import json
@@ -306,12 +306,12 @@ class Paso4(QWidget):
 
     def _guardar(self):
         if not self.lista:
-            QMessageBox.information(self, "Guardar", "Primero elige una carpeta de prueba.")
+            mensaje(self, "Guardar", "Primero elige una carpeta de prueba.")
             return
         d = QFileDialog.getExistingDirectory(self, "¿Dónde guardo los resultados?", str(Path.home()))
         if d:
             if Path(d).resolve() == Path(self.p.carpeta_prueba).resolve():
-                QMessageBox.warning(self, "Guardar", "Elige otra carpeta para no reemplazar tus originales.")
+                aviso(self, "Guardar", "Elige otra carpeta para no reemplazar tus originales.")
                 return
             if self.aplicador is None:
                 self._mostrar(self.tira.currentRow())

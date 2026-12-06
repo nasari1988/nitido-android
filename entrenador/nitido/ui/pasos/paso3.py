@@ -6,12 +6,12 @@ import queue
 
 from PySide6.QtCore import QPointF, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QImage, QPainter, QPen
-from PySide6.QtWidgets import (QGridLayout, QHBoxLayout, QListWidget, QMessageBox, QPlainTextEdit, QProgressBar,
+from PySide6.QtWidgets import (QGridLayout, QHBoxLayout, QListWidget, QPlainTextEdit, QProgressBar,
                                QPushButton, QVBoxLayout, QWidget)
 
 from ... import rutas
 from ...registro import log
-from ..comunes import Imagen, caja_tarjeta, con_pie, encabezado, transparente
+from ..comunes import aviso, pregunta, Imagen, caja_tarjeta, con_pie, encabezado, transparente
 from ..estilo import GRIS, NARANJA, VERDE, con_clase, etiqueta
 
 
@@ -244,10 +244,10 @@ class Paso3(QWidget):
         if self.proc is not None:
             return
         if not reanudar and (self.p.ruta / "modelo" / "ultima.pt").exists():
-            r = QMessageBox.question(self, "Empezar de cero",
+            r = pregunta(self, "Empezar de cero",
                                      "Ya hay un entrenamiento guardado. ¿Empezar de cero? "
                                      "(Para seguir donde se quedó, usa «Reanudar».)")
-            if r != QMessageBox.Yes:
+            if not r:
                 return
         cfg = rutas.leer_config()
         aj = dict(self.p.entreno, espejo=self.p.aumentos.get("espejo", True), giros=self.p.aumentos.get("giros", True),
@@ -347,7 +347,7 @@ class Paso3(QWidget):
             self._log("ERROR: " + m["texto"])
             log(m.get("detalle", ""))
             self.t_eta.setText(f'<span style="color:{NARANJA}">Se detuvo por un error (ver registro)</span>')
-            QMessageBox.warning(self, "Entrenamiento", "El entrenamiento se detuvo:\n\n" + m["texto"])
+            aviso(self, "Entrenamiento", "El entrenamiento se detuvo:\n\n" + m["texto"])
 
     def _terminado(self):
         self.reloj.stop()

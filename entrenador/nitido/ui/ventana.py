@@ -2,12 +2,12 @@
 from PySide6.QtCore import QThread, QUrl, Signal
 from PySide6.QtGui import QAction, QDesktopServices, QGuiApplication, QKeySequence
 from PySide6.QtWidgets import (QApplication, QComboBox, QDialog, QDialogButtonBox, QFormLayout, QHBoxLayout,
-                               QInputDialog, QLabel, QMainWindow, QMessageBox, QPlainTextEdit, QPushButton, QSpinBox,
+                               QInputDialog, QLabel, QMainWindow, QPlainTextEdit, QPushButton, QSpinBox,
                                QStackedWidget, QVBoxLayout, QWidget)
 
 from .. import VERSION, acceso, instalar, proyecto, rutas
 from ..registro import log
-from .comunes import transparente
+from .comunes import aviso, mensaje, pregunta, transparente
 from .estilo import GRIS, NARANJA, ROJO, VERDE, con_clase, etiqueta
 from .estilo import pintar_fondo
 from .lateral import Lateral
@@ -26,9 +26,11 @@ AYUDA_NVIDIA = (
     "<li>Si falta el driver: <code>sudo apt install system76-driver-nvidia</code> y reinicia.</li>"
     "<li>Vuelve a correr <code>bash instalar.sh</code> para que revise la tarjeta.</li></ol>"
     "<p>Con el modo «Híbrido» basta: el entrenamiento usa la NVIDIA aunque la pantalla use la Intel.</p>")
-AYUDA_SDK = ("<p>No hace falta que lo consigas tú: en la Fase 4 el Entrenador descargará solo el SDK de Qualcomm "
-             "<b>QAIRT 2.42.0.251225</b> (la misma versión que usa Nítido), lo verificará y le preparará su "
-             "Python 3.10 aparte.</p>")
+AYUDA_SDK = ("<p>No hace falta que lo consigas tú. En el <b>paso 5 · Mandar al teléfono</b>, pulsa "
+             "<b>«Instalar SDK»</b>: el Entrenador descarga de Qualcomm <b>QAIRT 2.42.0.251225</b> (la misma versión que "
+             "usa Nítido, más de 1 GB, sin cuenta), comprueba que el ZIP esté completo, guarda su huella sha256 y le "
+             "prepara un Python 3.10 propio.</p><p>Solo necesita una vez, en una terminal:<br>"
+             "<code>sudo apt install libc++1 libc++abi1 libunwind8</code></p>")
 
 
 class Ventana(QMainWindow):
@@ -65,7 +67,6 @@ class Ventana(QMainWindow):
         p1.preparados.connect(lambda idx: (p3.poner_indice(idx), self.ir_a(self.pila.currentIndex() + 1, guardar=False)))
         p3.estado_cambio.connect(self._estado_entreno)
         p3.modelo_nuevo.connect(lambda: (p4.modelo_cambio(), p5.actualizar(), self.ir_a(self.pila.currentIndex() + 1, guardar=False)))
-        self.monitor.pausar.connect(p3.pausar)
         self.lateral.elegir_paso.connect(self.ir_a)
         self.lateral.cambiar_proyecto.connect(self._menu_cambiar)
         self.lateral.abrir_ajustes.connect(self._limites)
@@ -140,7 +141,7 @@ class Ventana(QMainWindow):
 
         m = mb.addMenu("&Herramientas")
         self._accion(m, "Revisar equipo", self._revisar_equipo)
-        self._accion(m, "Reinstalar dependencias", lambda: QMessageBox.information(
+        self._accion(m, "Reinstalar dependencias", lambda: mensaje(
             self, "Reinstalar dependencias", "Cierra el Entrenador y, en una terminal dentro de la carpeta "
             f"<code>{rutas.RAIZ}</code>, corre:<br><br><code>bash instalar.sh</code>"))
         m.addSeparator()
@@ -157,17 +158,17 @@ class Ventana(QMainWindow):
         self._accion(m, "Pantalla completa", self._pantalla_completa, "F11")
 
         m = mb.addMenu("A&yuda")
-        self._accion(m, "Activar la NVIDIA en Pop!_OS", lambda: QMessageBox.information(self, "NVIDIA", AYUDA_NVIDIA))
-        self._accion(m, "Conseguir el SDK de Qualcomm", lambda: QMessageBox.information(self, "SDK", AYUDA_SDK))
+        self._accion(m, "Activar la NVIDIA en Pop!_OS", lambda: mensaje(self, "NVIDIA", AYUDA_NVIDIA))
+        self._accion(m, "Conseguir el SDK de Qualcomm", lambda: (self.ir_a(5), mensaje(self, "SDK de Qualcomm", AYUDA_SDK)))
         m.addSeparator()
-        self._accion(m, "Acerca de Nítido Entrenador", lambda: QMessageBox.about(
+        self._accion(m, "Acerca de Nítido Entrenador", lambda: mensaje(
             self, "Acerca de", f"<b>Nítido Entrenador {VERSION}</b><br>Entrena tus modelos de foto en tu PC y los "
             "manda a Nítido. Tus fotos nunca salen de tu computadora."))
 
     # ---------- proyecto ----------
     def abrir_proyecto(self, p):
         if self.pasos[2].proc is not None:
-            QMessageBox.information(self, "Proyecto", "Detén el entrenamiento antes de cambiar de proyecto.")
+            mensaje(self, "Proyecto", "Detén el entrenamiento antes de cambiar de proyecto.")
             return
         self.p = p
         self.pasos[2].poner_indice(None)
@@ -240,11 +241,11 @@ class Ventana(QMainWindow):
         self.abrir_proyecto(proyecto.duplicar(self.p))
 
     def _borrar(self):
-        r = QMessageBox.question(self, "Borrar proyecto",
+        r = pregunta(self, "Borrar proyecto",
                                  f"¿Borrar el proyecto «{self.p.nombre}»?<br><br>Se borra su carpeta "
                                  f"<code>{self.p.ruta}</code> con lo que el Entrenador haya preparado y entrenado. "
                                  "<b>Tus fotos originales no se tocan.</b>")
-        if r != QMessageBox.Yes:
+        if not r:
             return
         proyecto.borrar(self.p)
         log(f"proyecto borrado: {self.p.ruta}")
@@ -252,7 +253,6 @@ class Ventana(QMainWindow):
 
     # ---------- entrenamiento ----------
     def _estado_entreno(self, e):
-        self.monitor.entrenando = e == "entrenando"
         self.a_iniciar.setEnabled(e == "parado")
         self.a_pausar.setEnabled(e == "entrenando")
         self.a_detener.setEnabled(e in ("entrenando", "pausado"))
@@ -306,7 +306,7 @@ class Ventana(QMainWindow):
         import shutil
         origen = self.p.ruta / "modelo" / "mejor.pt"
         if not origen.exists():
-            QMessageBox.information(self, "Exportar", "Todavía no hay un modelo entrenado.")
+            mensaje(self, "Exportar", "Todavía no hay un modelo entrenado.")
             return
         destino, _ = QFileDialog.getSaveFileName(self, "Guardar copia del modelo", str(origen.name), "PyTorch (*.pt)")
         if destino:
@@ -315,7 +315,7 @@ class Ventana(QMainWindow):
     # ---------- autoprueba ----------
     def autoprueba(self, cerrar_al_terminar=False):
         if self.pasos[2].proc is not None:
-            QMessageBox.information(self, "Autoprueba", "Detén el entrenamiento antes de correr la autoprueba.")
+            mensaje(self, "Autoprueba", "Detén el entrenamiento antes de correr la autoprueba.")
             return
         d = DialogoAutoprueba(self, cerrar_al_terminar)
         d.show()
@@ -336,7 +336,7 @@ class Ventana(QMainWindow):
                   f"{gpu.get('vram_gb')} GB · CUDA {gpu.get('cuda')}"
         else:
             txt = "! PyTorch no ve la tarjeta: se entrena con el procesador. " + AYUDA_NVIDIA
-        QMessageBox.information(self, "Revisar equipo",
+        mensaje(self, "Revisar equipo",
                                 f"{txt}<br><br>PyTorch {marca.get('torch')} ({marca.get('indice')}) · Python "
                                 f"{marca.get('python')} · {marca.get('sistema')}<br>Preparado el {marca.get('fecha')}"
                                 "<br><br>Para revisar de nuevo, corre <code>bash instalar.sh</code>.")
@@ -344,16 +344,16 @@ class Ventana(QMainWindow):
     def _crear_acceso(self):
         try:
             d = acceso.crear_acceso()
-            QMessageBox.information(self, "Acceso", f"Listo: búscalo como «Nítido Entrenador».<br><code>{d}</code>")
+            mensaje(self, "Acceso", f"Listo: búscalo como «Nítido Entrenador».<br><code>{d}</code>")
         except OSError as e:
-            QMessageBox.warning(self, "Acceso", f"No se pudo crear: {e}")
+            aviso(self, "Acceso", f"No se pudo crear: {e}")
 
     def _limites(self):
         cfg = rutas.leer_config()
         d = QDialog(self)
         d.setWindowTitle("Límites de temperatura")
         f = QFormLayout(d)
-        f.addRow(QLabel("Si se pasan, el Entrenador te avisa y te ofrece pausar."))
+        f.addRow(QLabel("Arriba de estos límites, la temperatura se pinta en naranja en el monitor."))
         gpu, cpu = QSpinBox(), QSpinBox()
         for s, k in ((gpu, "limite_gpu_c"), (cpu, "limite_cpu_c")):
             s.setRange(60, 100)
@@ -391,13 +391,14 @@ class Ventana(QMainWindow):
 
     def closeEvent(self, e):
         if self.pasos[2].proc is not None:
-            r = QMessageBox.question(self, "Salir", "Hay un entrenamiento en marcha. Se guardará la última vuelta "
+            r = pregunta(self, "Salir", "Hay un entrenamiento en marcha. Se guardará la última vuelta "
                                                     "y podrás reanudarlo después. ¿Salir?")
-            if r != QMessageBox.Yes:
+            if not r:
                 e.ignore()
                 return
             self.pasos[2].cerrar()
         self.pasos[0].detener()
+        self.pasos[4].detener()
         for p in self.pasos:
             c = getattr(p, "cargador", None)
             if c:
@@ -489,8 +490,8 @@ class DialogoAutoprueba(QDialog):
 
     def closeEvent(self, e):
         if self.hilo.isRunning():
-            r = QMessageBox.question(self, "Autoprueba", "La autoprueba sigue corriendo. ¿Esperar a que termine?")
-            if r == QMessageBox.Yes:
+            r = pregunta(self, "Autoprueba", "La autoprueba sigue corriendo. ¿Esperar a que termine?")
+            if r:
                 e.ignore()
                 return
         super().closeEvent(e)

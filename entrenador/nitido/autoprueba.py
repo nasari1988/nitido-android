@@ -93,14 +93,24 @@ def correr(avisar=lambda tipo, datos: None, con_sdk=True, vueltas=120):
 
     # 4 · datos inventados y preparación
     def preparar():
-        from . import fotos, preparar as P, sintetico
+        from . import parejas as PJ, preparar as P, sintetico
         esp = sintetico.crear(tmp / "datos")
-        pares, sa, sd = fotos.emparejar(tmp / "datos" / "antes", tmp / "datos" / "despues")
+        d = tmp / "datos" / "despues"
+        (d / "foto_07.jpg").rename(d / "foto_07-Editar.jpg")   # como lo exporta un editor
+        (d / "foto_09.jpg").rename(d / "exportada_4821.jpg")   # nombre que no se parece en nada
+        pares_d, sa, sd = PJ.emparejar(tmp / "datos" / "antes", d, 85, cache=PJ.Cache(tmp / "huellas.json"))
+        pares = [(x["nombre"], x["antes"], x["despues"]) for x in pares_d]
+        como = {x["nombre"]: x for x in pares_d}
         idx = P.preparar_todo(proy, [(n, str(a), str(d)) for n, a, d in pares], 256)
         por = {e["nombre"]: e for e in idx["pares"]}
         problemas = []
         if len(pares) != 12 or [p.name for p in sa + sd] != [esp["sin_pareja"]]:
             problemas.append(f"emparejado: {len(pares)} pares, sin pareja {[p.name for p in sa + sd]}")
+        if como.get("foto_07.jpg", {}).get("despues", Path()).name != "foto_07-Editar.jpg":
+            problemas.append("no emparejó foto_07 con foto_07-Editar")
+        if como.get("foto_09.jpg", {}).get("despues", Path()).name != "exportada_4821.jpg":
+            problemas.append("no emparejó foto_09 por contenido")
+        datos["sim"] = como.get("foto_09.jpg", {}).get("similitud")
         m = por[esp["movida"]]
         if m["estado"] != "corregido":
             problemas.append(f"la foto movida quedó «{m['estado']}»: {m['detalle']}")
@@ -112,9 +122,10 @@ def correr(avisar=lambda tipo, datos: None, con_sdk=True, vueltas=120):
         if apartados:
             problemas.append(f"apartados: {apartados}")
         estados = {k: sum(1 for e in idx["pares"] if e["estado"] == k) for k in ("ok", "corregido", "apartado")}
-        txt = f"{len(pares)} pares, 1 sin pareja · {estados} · movida: {m['detalle']} (se movió 9,8 px y 0,6°)"
+        txt = f"{len(pares)} pares, 1 sin pareja · {estados} · movida: {m['detalle']} (se movió 9,8 px y 0,6°) · " \
+              f"«-Editar» por nombre parecido · nombre distinto por contenido ({datos.get('sim')} %)"
         return ("falla" if problemas else "ok"), txt + ("" if not problemas else " · " + " · ".join(problemas))
-    if pr.paso("Preparación automática (emparejar, alinear, rellenar)", preparar) == "falla":
+    if pr.paso("Preparación automática (emparejar por nombre y contenido, alinear, rellenar)", preparar) == "falla":
         return _terminar(pr, tmp, avisar)
 
     # 5 · entrenamiento en proceso aparte, con memoria llena simulada y pausa/reanudar

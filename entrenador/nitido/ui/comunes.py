@@ -1,7 +1,7 @@
 """Piezas que se repiten en los pasos."""
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtGui import QPixmap
-from PySide6.QtWidgets import (QButtonGroup, QFrame, QHBoxLayout, QLabel, QPushButton, QSizePolicy,
+from PySide6.QtWidgets import (QButtonGroup, QDialog, QFrame, QHBoxLayout, QLabel, QPushButton, QSizePolicy,
                                QVBoxLayout, QWidget)
 
 from .estilo import GRIS, con_clase, etiqueta, tarjeta
@@ -130,3 +130,59 @@ def fila_estado(simbolo, color, titulo, detalle, apagado=False):
     v.addWidget(etiqueta(detalle, "lbl", ajustar=True))
     h.addLayout(v, 1)
     return w
+
+
+# ---------- avisos propios ----------
+# Los QMessageBox de Qt no se agrandan bien en COSMIC/Wayland y cortaban el texto; esta ventana
+# se ajusta a su contenido, con un ancho fijo y el texto en varias líneas.
+def _cuadro(padre, titulo, html, tipo, botones):
+    from html import escape
+
+    from .estilo import NARANJA, VERDE, con_clase
+    d = QDialog(padre)
+    d.setWindowTitle(titulo)
+    d.setMinimumWidth(560)
+    v = QVBoxLayout(d)
+    v.setContentsMargins(24, 20, 24, 18)
+    v.setSpacing(16)
+    fila = QHBoxLayout()
+    fila.setSpacing(14)
+    color, simbolo = (NARANJA, "!") if tipo == "aviso" else (VERDE, "i")
+    ico = QLabel(f'<span style="color:{color};font-size:22px;font-weight:700">{simbolo}</span>')
+    ico.setFixedWidth(26)
+    ico.setAlignment(Qt.AlignHCenter | Qt.AlignTop)
+    fila.addWidget(ico)
+    texto = QLabel(html if "<" in html else escape(html).replace("\n", "<br>"))
+    texto.setWordWrap(True)
+    texto.setTextFormat(Qt.RichText)
+    texto.setTextInteractionFlags(Qt.TextSelectableByMouse)
+    texto.setMinimumWidth(480)
+    fila.addWidget(texto, 1)
+    v.addLayout(fila)
+    abajo = QHBoxLayout()
+    abajo.addStretch(1)
+    resultado = {"si": False}
+    for i, (t, si) in enumerate(botones):
+        b = QPushButton(t)
+        if i == len(botones) - 1:
+            con_clase(b, "pri")
+            b.setDefault(True)
+        b.clicked.connect(lambda _=False, si=si: (resultado.__setitem__("si", si), d.accept()))
+        abajo.addWidget(b)
+    v.addLayout(abajo)
+    d.adjustSize()
+    d.exec()
+    return resultado["si"]
+
+
+def mensaje(padre, titulo, html):
+    _cuadro(padre, titulo, html, "info", [("Aceptar", True)])
+
+
+def aviso(padre, titulo, html):
+    _cuadro(padre, titulo, html, "aviso", [("Aceptar", True)])
+
+
+def pregunta(padre, titulo, html, si="Sí", no="No"):
+    """True si eligió «si»."""
+    return _cuadro(padre, titulo, html, "aviso", [(no, False), (si, True)])

@@ -1,12 +1,12 @@
 """Paso 5: convertir para la NPU del Poco F7 y mandar por Wi-Fi. Solo al pulsar «Mandar al teléfono».
 Si la conversión falla o la comparación sale mal, no se manda nada y se dice por qué."""
-from PySide6.QtCore import Qt, QThread, Signal
+from PySide6.QtCore import Qt, QThread, QTimer, Signal
 from PySide6.QtGui import QImage, QPixmap
-from PySide6.QtWidgets import (QDialog, QGridLayout, QHBoxLayout, QLabel, QMessageBox, QPlainTextEdit, QProgressBar,
+from PySide6.QtWidgets import (QDialog, QGridLayout, QHBoxLayout, QLabel, QPlainTextEdit, QProgressBar,
                                QPushButton, QVBoxLayout, QWidget)
 
 from ...registro import log
-from ..comunes import Imagen, caja_tarjeta, con_pie, encabezado, transparente
+from ..comunes import aviso, Imagen, caja_tarjeta, con_pie, encabezado, transparente
 from ..estilo import AZUL, GRIS, NARANJA, ROJO, VERDE, con_clase, etiqueta
 
 FILAS = [("exportar", "Exportar ONNX", "opset 17 · entrada fija"),
@@ -130,6 +130,7 @@ class Paso5(QWidget):
         transparente(self)
         self.p = None
         self.hilo = None
+        self.viejos = []
         v = QVBoxLayout(self)
         v.setContentsMargins(0, 0, 0, 0)
         v.setSpacing(18)
@@ -217,6 +218,22 @@ class Paso5(QWidget):
         self.b_mandar.setEnabled(hay and self.hilo is None)
         self.b_mandar.setToolTip("" if hay else "Primero entrena un modelo (paso 3)")
 
+    def _retirar(self):
+        """El hilo avisa al final de su trabajo y puede seguir vivo un instante: se guarda hasta que acabe
+        (si se suelta antes, Qt cierra la app)."""
+        h, self.hilo = self.hilo, None
+        if h is not None and h not in self.viejos:
+            self.viejos.append(h)
+            h.finished.connect(self._purgar)
+
+    def _purgar(self):
+        QTimer.singleShot(200, lambda: setattr(self, "viejos", [x for x in self.viejos if not x.isFinished()]))
+
+    def detener(self):
+        for h in [self.hilo] + list(self.viejos):
+            if h is not None:
+                h.wait()
+
     def _log(self, t):
         self.reg.appendPlainText(t)
         log("npu: " + t)
@@ -231,12 +248,12 @@ class Paso5(QWidget):
         self.hilo.start()
 
     def _sdk_listo(self, ok, error):
-        self.hilo = None
+        self._retirar()
         self.b_sdk.setEnabled(True)
         self.barra_sdk.hide()
         if not ok:
             self._log("ERROR: " + error)
-            QMessageBox.warning(self, "SDK de Qualcomm", error)
+            aviso(self, "SDK de Qualcomm", error)
         self.actualizar()
 
     def _mandar(self):
@@ -261,7 +278,7 @@ class Paso5(QWidget):
                 im.poner(QImage(str(carpeta / f"{n}.png")))
 
     def _convertido(self, destino, error):
-        self.hilo = None
+        self._retirar()
         self.actualizar()
         if not destino or destino == "None":
             for f in self.filas.values():

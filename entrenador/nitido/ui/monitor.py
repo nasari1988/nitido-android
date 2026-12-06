@@ -1,16 +1,13 @@
 """Panel del monitor, siempre visible a la derecha: CPU, RAM, GPU y VRAM cada segundo.
-Si algo pasa del límite de temperatura avisa y ofrece pausar el entrenamiento."""
-import time
-
-from PySide6.QtCore import QTimer, Signal
-from PySide6.QtWidgets import QFrame, QHBoxLayout, QProgressBar, QPushButton, QVBoxLayout
+Si una temperatura pasa de su límite se pinta en naranja; no hay aviso ni pausa automática
+(la laptop se frena sola si de verdad se calienta)."""
+from PySide6.QtCore import QTimer
+from PySide6.QtWidgets import QFrame, QHBoxLayout, QProgressBar, QVBoxLayout
 
 from .. import instalar, rutas
 from ..registro import log
 from ..sensores import Sensores
-from .estilo import NARANJA, VERDE, con_clase, etiqueta, tarjeta
-
-ESPERA_AVISO_S = 600  # «Seguir» calla el aviso 10 minutos
+from .estilo import NARANJA, VERDE, etiqueta, tarjeta
 
 
 def _c(v):
@@ -54,14 +51,10 @@ class Medidor(QFrame):
 
 
 class Monitor(QFrame):
-    pausar = Signal()
-
     def __init__(self):
         super().__init__()
         self.setObjectName("monitor")
         self.setFixedWidth(340)
-        self.entrenando = False
-        self.callado_hasta = 0
         self.ultima = {}
         v = QVBoxLayout(self)
         v.setContentsMargins(16, 20, 16, 16)
@@ -74,25 +67,6 @@ class Monitor(QFrame):
         self.m = {k: Medidor(n, "") for k, n in (("cpu", "CPU"), ("ram", "RAM"), ("gpu", "GPU"), ("vram", "VRAM"))}
         for w in self.m.values():
             v.addWidget(w)
-
-        self.aviso = QFrame()
-        self.aviso.setObjectName("aviso")
-        av = QVBoxLayout(self.aviso)
-        av.setContentsMargins(16, 12, 16, 12)
-        av.setSpacing(8)
-        av.addWidget(etiqueta(f'<span style="color:{NARANJA}">!</span> Se está calentando', "fuerte"))
-        self.aviso_txt = etiqueta("", None, ajustar=True)
-        av.addWidget(self.aviso_txt)
-        fila = QHBoxLayout()
-        self.b_pausar = con_clase(QPushButton("Pausar ahora"), "pri")
-        self.b_pausar.clicked.connect(self._pausar)
-        b_seguir = QPushButton("Seguir")
-        b_seguir.clicked.connect(self._callar)
-        fila.addWidget(self.b_pausar, 1)
-        fila.addWidget(b_seguir)
-        av.addLayout(fila)
-        self.aviso.hide()
-        v.addWidget(self.aviso)
         v.addStretch(1)
 
         marca = instalar.leer_marca() or {}
@@ -137,30 +111,6 @@ class Monitor(QFrame):
                                  f"de {d['vram_total_gb']:.1f} GB")
         else:
             self.m["vram"].poner("—", 0, "sin sensor (NVML)")
-        caliente = cpu_cal or gpu_cal
-        if caliente and time.time() >= self.callado_hasta:
-            partes = []
-            if gpu_cal:
-                partes.append(f"La tarjeta está a {d['gpu_c']:.0f} °C (tu límite: {lim_gpu} °C).")
-            if cpu_cal:
-                partes.append(f"El procesador está a {d['cpu_c']:.0f} °C (tu límite: {lim_cpu} °C).")
-            partes.append("Pausar guarda la vuelta actual y deja enfriar." if self.entrenando else
-                          "No hay un entrenamiento en marcha.")
-            self.aviso_txt.setText(" ".join(partes))
-            self.b_pausar.setEnabled(self.entrenando)
-            if not self.aviso.isVisible():
-                log(" ".join(partes[:-1]))
-            self.aviso.show()
-        elif not caliente:
-            self.aviso.hide()
-
-    def _pausar(self):
-        self.aviso.hide()
-        self.pausar.emit()
-
-    def _callar(self):
-        self.callado_hasta = time.time() + ESPERA_AVISO_S
-        self.aviso.hide()
 
     def closeEvent(self, e):
         self.reloj.stop()

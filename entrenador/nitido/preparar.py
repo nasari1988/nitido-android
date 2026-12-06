@@ -140,7 +140,8 @@ def preparar_par(antes_ruta, despues_ruta, lado, destino, clave):
             px = esc * (math.cos(ang) * cx - math.sin(ang) * cy) + al["dx"]
             py = esc * (math.sin(ang) * cx + math.cos(ang) * cy) + al["dy"]
             mov = math.hypot(px - cx, py - cy) / max(s_a, 1e-6)
-        detalle = f"corregido solo: {mov:.0f} px" + (f", giro {al['giro']:.1f}°" if abs(al["giro"]) >= 0.1 else "") \
+        detalle = (f"corregido solo: {mov:.0f} px" if mov >= 1 else "corregido solo: ajuste fino") + \
+            (f", giro {al['giro']:.1f}°" if abs(al["giro"]) >= 0.1 else "") \
             + (", tamaño igualado" if distinto or abs(al["escala"] - 1) >= 0.01 else "")
         if not al.get("corregido"):
             detalle = "tamaño igualado solo"

@@ -31,6 +31,7 @@ class Proyecto:
     aumentos: dict = field(default_factory=lambda: {"espejo": True, "giros": True})
     entreno: dict = field(default_factory=lambda: {"lado": 768, "vueltas": 80, "lote": 4, "base": 24})
     parejas: dict = field(default_factory=dict)  # «antes» → «después» elegido a mano
+    similitud_min: int = 85  # para emparejar por contenido cuando los nombres no coinciden
     paso: int = 1
     creado: str = field(default_factory=lambda: time.strftime("%Y-%m-%d %H:%M"))
     ruta: Path = field(default=None, compare=False, repr=False)

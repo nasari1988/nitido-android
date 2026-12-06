@@ -3,10 +3,10 @@ segundo plano: empareja por nombre, alinea (corrige movimiento, giro leve y tama
 cuadrado y reduce. Lo que no se puede alinear con seguridad se aparta; nada se borra."""
 from pathlib import Path
 
-from PySide6.QtCore import QSize, Qt, QThread, Signal
+from PySide6.QtCore import QSize, Qt, QThread, QTimer, Signal
 from PySide6.QtGui import QColor, QIcon, QPixmap
-from PySide6.QtWidgets import (QFileDialog, QGridLayout, QHBoxLayout, QListView, QListWidget, QListWidgetItem,
-                               QPushButton, QVBoxLayout, QWidget)
+from PySide6.QtWidgets import (QFileDialog, QGridLayout, QHBoxLayout, QLabel, QListView, QListWidget,
+                               QListWidgetItem, QPushButton, QSlider, QVBoxLayout, QWidget)
 
 from ... import fotos
 from ...registro import log
@@ -41,6 +41,36 @@ class Preparador(QThread):
             self.fallo.emit(f"{e.__class__.__name__}: {e}")
 
 
+class Buscador(QThread):
+    """Empareja en segundo plano (mirar el contenido de muchas fotos tarda un poco la primera vez)."""
+    avance = Signal(int, int)
+    listo = Signal(list, list, list)
+    fallo = Signal(str)
+
+    def __init__(self, p):
+        super().__init__()
+        self.p = p
+        self._cancelar = False
+
+    def cancelar(self):
+        self._cancelar = True
+
+    def run(self):
+        from ... import parejas
+        try:
+            cache = parejas.Cache(self.p.ruta / "cache" / "huellas.json")
+            pares, sa, sd = parejas.emparejar(self.p.carpeta_antes, self.p.carpeta_despues, self.p.similitud_min,
+                                              self.p.parejas, cache, lambda i, n: self.avance.emit(i, n),
+                                              lambda: self._cancelar)
+            if not self._cancelar:
+                self.listo.emit(pares, sa, sd)
+        except Exception as e:  # noqa: BLE001
+            self.fallo.emit(f"{e.__class__.__name__}: {e}")
+
+
+POR = {"nombre": "", "manual": "elegida a mano", "parecido": "nombre parecido", "contenido": "por contenido"}
+
+
 class Paso1(QWidget):
     cambio = Signal()
     siguiente = Signal()
@@ -55,6 +85,9 @@ class Paso1(QWidget):
         self.estados = {}
         self.indice = None
         self.trabajo = None
+        self.buscador = None
+        self.viejos = []  # hilos cancelados que todavía están terminando (no se pueden soltar antes)
+        self.info = {}
         self.cargador = fotos.Cargador(self)
         self.cargador.lista.connect(self._foto_lista)
 
@@ -69,6 +102,24 @@ class Paso1(QWidget):
         der.addWidget(self.b_antes)
         der.addWidget(self.b_despues)
         v.addWidget(cab)
+
+        fila_sim = QHBoxLayout()
+        fila_sim.setSpacing(12)
+        fila_sim.addWidget(QLabel("Similitud mínima"))
+        self.sim = QSlider(Qt.Horizontal)
+        self.sim.setRange(50, 100)
+        self.sim.setValue(85)
+        self.sim.setFixedWidth(260)
+        self.sim.setToolTip("Para emparejar fotos cuyos nombres no coinciden: compara la forma de las fotos (no el "
+                            "color). Más alto = más estricto.")
+        self.t_sim = etiqueta("85 %", "fuerte")
+        self.sim.valueChanged.connect(lambda x: self.t_sim.setText(f"{x} %"))
+        self.sim.sliderReleased.connect(self._cambiar_similitud)
+        fila_sim.addWidget(self.sim)
+        fila_sim.addWidget(self.t_sim)
+        fila_sim.addWidget(etiqueta("para fotos con nombres distintos · 85–95 %: la misma foto editada · "
+                                    "menos de 70 %: puede juntar fotos parecidas", "lbl"), 1)
+        v.addLayout(fila_sim)
 
         card, c = caja_tarjeta()
         fila = QGridLayout()
@@ -114,7 +165,18 @@ class Paso1(QWidget):
     # ---------- proyecto ----------
     def set_proyecto(self, p):
         self.p = p
+        self.sim.blockSignals(True)
+        self.sim.setValue(int(p.similitud_min))
+        self.t_sim.setText(f"{int(p.similitud_min)} %")
+        self.sim.blockSignals(False)
         self.recargar()
+
+    def _cambiar_similitud(self):
+        if self.p and self.sim.value() != self.p.similitud_min:
+            self.p.similitud_min = self.sim.value()
+            log(f"similitud mínima: {self.p.similitud_min} %")
+            self.cambio.emit()
+            self.recargar()
 
     def _elegir(self, cual):
         actual = getattr(self.p, f"carpeta_{cual}") or str(Path.home())
@@ -142,34 +204,60 @@ class Paso1(QWidget):
             self.cambio.emit()
             self.recargar()
 
-    def _emparejar(self):
-        p = self.p
-        pares, solo_a, solo_d = fotos.emparejar(p.carpeta_antes, p.carpeta_despues)
-        manual = {k: Path(v) for k, v in (p.parejas or {}).items() if Path(v).is_file()}
-        pares = [(n, a, manual.get(a.name, d)) for n, a, d in pares]
-        usados = {str(d) for _, _, d in pares}
-        for a in list(solo_a):
-            if a.name in manual:
-                pares.append((a.name, a, manual[a.name]))
-                usados.add(str(manual[a.name]))
-                solo_a.remove(a)
-        solo_d = [d for d in solo_d if str(d) not in usados]
-        pares.sort(key=lambda t: t[0].lower())
-        return pares, solo_a, solo_d
+    def _retirar(self, t):
+        """Un hilo que avisó que terminó puede seguir vivo unos instantes: se guarda hasta que acabe.
+        La limpieza la hace un método de la ventana (corre en el hilo de la ventana, nunca en el del hilo
+        que termina: soltar un QThread desde sí mismo cierra la app)."""
+        if t is not None and t not in self.viejos:
+            self.viejos.append(t)
+            t.finished.connect(self._purgar)
+
+    def _purgar(self):
+        QTimer.singleShot(200, lambda: setattr(self, "viejos", [x for x in self.viejos if not x.isFinished()]))
+
+    def _soltar(self, t):
+        """Cancela un hilo sin esperarlo: deja de escucharlo y lo guarda hasta que termine solo."""
+        if t is None:
+            return
+        t.cancelar()
+        for senal in (t.avance, t.listo, t.fallo):
+            try:
+                senal.disconnect()
+            except (RuntimeError, TypeError):
+                pass
+        self._retirar(t)
 
     def recargar(self):
-        if self.trabajo:
-            self.trabajo.cancelar()
-            self.trabajo.wait(5000)
-            self.trabajo = None
+        self._soltar(self.trabajo)
+        self._soltar(self.buscador)
+        self.trabajo = self.buscador = None
         self.cargador.cancelar()
         self.tira.clear()
-        self.items, self.filas, self.estados, self.indice = {}, [], {}, None
+        self.items, self.filas, self.estados, self.indice, self.info = {}, [], {}, None, {}
+        self.pares = []
+        self.b_sig.setEnabled(False)
         p = self.p
         if p and p.carpeta_antes and p.carpeta_despues:
-            self.pares, solo_a, solo_d = self._emparejar()
+            self.resumen.setText("Buscando parejas…")
+            self.buscador = Buscador(p)
+            self.buscador.avance.connect(lambda i, n: self.resumen.setText(f"Comparando fotos para emparejar: {i} de {n}…"))
+            self.buscador.listo.connect(self._construir)
+            self.buscador.fallo.connect(self._fallo)
+            self.buscador.start()
         else:
-            self.pares, solo_a, solo_d = [], [], []
+            self._construir([], [], [])
+
+    def _construir(self, pares, solo_a, solo_d):
+        quien = self.sender()
+        if isinstance(quien, Buscador) and quien is not self.buscador:
+            return  # aviso atrasado de una búsqueda ya cancelada
+        self._retirar(self.buscador)
+        self.buscador = None
+        self._soltar(self.trabajo)
+        self.trabajo = None
+        p = self.p
+        self.pares = [(x["nombre"], x["antes"], x["despues"]) for x in pares]
+        self.info = {str(x["antes"]): x for x in pares}
         for i, (nombre, a, d) in enumerate(self.pares):
             it = QListWidgetItem(self._icono_vacio(), f"{nombre}\npreparando…")
             it.setToolTip(f"{a}\n{d}")
@@ -181,7 +269,8 @@ class Paso1(QWidget):
             es_antes = ruta in solo_a
             it = QListWidgetItem(self._icono_vacio(), f"{ruta.name}\nfalta {'«después»' if es_antes else '«antes»'}")
             it.setForeground(QColor(ROJO))
-            it.setToolTip(f"{ruta}\nNo encontré su pareja con el mismo nombre." +
+            it.setToolTip(f"{ruta}\nNo encontré su pareja ni por nombre ni por contenido (similitud mínima "
+                          f"{p.similitud_min} %)." +
                           ("\nPuedes elegirla con «Elegir otra pareja…»." if es_antes else ""))
             self.tira.addItem(it)
             self.filas.append({"tipo": "sin_pareja", "antes": ruta if es_antes else None,
@@ -197,7 +286,11 @@ class Paso1(QWidget):
             self.trabajo.fallo.connect(self._fallo)
             self.trabajo.start()
             self.resumen.setText(f"Preparando 0 de {len(self.pares)}…")
-            log(f"preparando {len(self.pares)} pares a {p.entreno.get('lado', 1024)}×{p.entreno.get('lado', 1024)}")
+            por = {}
+            for x in pares:
+                por[x["por"]] = por.get(x["por"], 0) + 1
+            log(f"parejas: {por} · sin pareja: {len(solo_a) + len(solo_d)} · preparando a "
+                f"{p.entreno.get('lado', 768)}×{p.entreno.get('lado', 768)}")
         else:
             if self.filas:
                 self.tira.setCurrentRow(0)
@@ -208,8 +301,8 @@ class Paso1(QWidget):
             self.estado_par.setText("")
             self.resumen.setText("Elige las dos carpetas. Los pares se encuentran por nombre de archivo."
                                  if not (p and p.carpeta_antes and p.carpeta_despues) else
-                                 f'<span style="color:{ROJO}">No hay ningún par con el mismo nombre en las dos '
-                                 f'carpetas.</span>')
+                                 f'<span style="color:{ROJO}">No encontré ninguna pareja, ni por nombre ni por '
+                                 f'contenido. Prueba bajar la similitud mínima.</span>')
 
     def _icono_vacio(self):
         pm = QPixmap(MINIATURA)
@@ -218,6 +311,8 @@ class Paso1(QWidget):
 
     # ---------- preparación ----------
     def _avance(self, i, total, e):
+        if self.sender() is not None and self.sender() is not self.trabajo:
+            return
         self.estados[e["antes"]] = e
         fila = next((f for f in self.filas if f["tipo"] == "par" and str(f["antes"]) == e["antes"]), None)
         if fila:
@@ -228,12 +323,22 @@ class Paso1(QWidget):
 
     def _pintar_fila(self, fila, e):
         texto = {"ok": "Alineado", "corregido": "Corregido solo", "apartado": "Apartado"}.get(e["estado"], e["estado"])
-        fila["item"].setToolTip(f"{fila['antes']}\n{fila['despues']}\n{e['detalle']}")
+        x = self.info.get(str(fila["antes"]), {})
+        if x.get("por") == "contenido":
+            texto += f" · {x.get('similitud', 0):.0f} %"
+        elif x.get("por") in ("parecido", "manual"):
+            texto += " · " + {"parecido": "por nombre", "manual": "a mano"}[x["por"]]
+        fila["item"].setToolTip(f"{fila['antes']}\n{fila['despues']}\n{e['detalle']}" +
+                                (f"\nPareja: {POR[x['por']]}" + (f" ({x.get('similitud', 0):.0f} %)" if x.get('similitud') else "")
+                                 if x.get("por") and x["por"] != "nombre" else ""))
         fila["item"].setText(f"{fila['nombre']}\n{texto}")
         fila["item"].setForeground(QColor(COLORES.get(e["estado"], GRIS)))
 
     def _listo(self, idx):
+        if self.sender() is not None and self.sender() is not self.trabajo:
+            return
         self.indice = idx
+        self._retirar(self.trabajo)
         self.trabajo = None
         pares = idx["pares"]
         n = {k: sum(1 for e in pares if e["estado"] == k) for k in ("ok", "corregido", "apartado")}
@@ -256,7 +361,9 @@ class Paso1(QWidget):
         self.preparados.emit(idx)
 
     def _fallo(self, texto):
-        self.trabajo = None
+        self._retirar(self.trabajo)
+        self._retirar(self.buscador)
+        self.trabajo = self.buscador = None
         self.resumen.setText(f'<span style="color:{ROJO}">No se pudo preparar: {texto}</span>')
         log("preparación falló: " + texto)
 
@@ -278,12 +385,20 @@ class Paso1(QWidget):
         elif e is None:
             self.estado_par.setText(f'<span style="color:{GRIS}">Preparando…</span>')
         elif e["estado"] == "ok":
-            self.estado_par.setText(f'<span style="color:{VERDE}">✓ Alineación correcta</span>')
+            self.estado_par.setText(f'<span style="color:{VERDE}">✓ Alineación correcta</span>' + self._como(f))
         elif e["estado"] == "corregido":
-            self.estado_par.setText(f'<span style="color:{AZUL}">✓ {e["detalle"].capitalize()}</span>')
+            self.estado_par.setText(f'<span style="color:{AZUL}">✓ {e["detalle"].capitalize()}</span>' + self._como(f))
         else:
             self.estado_par.setText(f'<span style="color:{NARANJA}">Apartado del entrenamiento: {e["detalle"]}. '
                                     f'Si la pareja es otra foto, elígela.</span>')
+
+    def _como(self, f):
+        x = self.info.get(str(f["antes"]), {})
+        if x.get("por") == "contenido":
+            return f'  <span style="color:{GRIS}">· emparejada por contenido ({x.get("similitud", 0):.0f} %)</span>'
+        if x.get("por") in ("parecido", "manual"):
+            return f'  <span style="color:{GRIS}">· pareja por {POR[x["por"]]}</span>'
+        return ""
 
     def _foto_lista(self, clave, img, tam):
         tipo, i = clave
@@ -304,6 +419,10 @@ class Paso1(QWidget):
         return self.pares[0][1] if self.pares else None
 
     def detener(self):
-        if self.trabajo:
-            self.trabajo.cancelar()
-            self.trabajo.wait(5000)
+        """Al cerrar la ventana: cancela y espera a que todos los hilos terminen (si no, Qt se cae al salir)."""
+        for t in [self.trabajo, self.buscador] + list(self.viejos):
+            if t is not None:
+                t.cancelar()
+        for t in [self.trabajo, self.buscador] + list(self.viejos):
+            if t is not None:
+                t.wait()
