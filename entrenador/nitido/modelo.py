@@ -219,9 +219,44 @@ def multiplo(tipo):
     return getattr(TIPOS[tipo], "MULTIPLO", 8)
 
 
-def aplicar_correccion(x, correccion):
-    """La foto (canales 0–2 de la entrada) más la corrección, dentro de 0–1."""
+def aplicar_correccion(x, correccion, limite=None):
+    """La foto (canales 0–2 de la entrada) más la corrección, dentro de 0–1.
+    Con `limite` (1×1×L×L, 0–1) la corrección solo actúa dentro de la silueta."""
+    if limite is not None:
+        correccion = correccion * limite
     return (x[:, :3] + correccion).clamp(0, 1)
+
+
+# ---------- silueta (de tu proyecto anterior: mascara_cuerpo; allá el fondo era blanco) ----------
+# Va fuera de la red, en el código de la app (aquí y en el teléfono): solo comparar colores y agrandar una
+# máscara. Sin modelos de terceros.
+def fondo(antes):
+    """Color del fondo (mediana de la orilla del cuadro) y si es liso (≥ 80 % de la orilla parecida)."""
+    orilla = torch.cat([antes[:, :, :4].flatten(2), antes[:, :, -4:].flatten(2),
+                        antes[:, :, :, :4].flatten(2), antes[:, :, :, -4:].flatten(2)], 2)
+    ref = orilla.median(2).values[..., None, None]
+    liso = ((orilla - ref[..., 0]).abs().amax(1) < 0.08).float().mean(1) >= 0.8
+    return ref, liso
+
+
+def silueta(img, ref, umbral=0.08, ancho=0.02):
+    """1 = cuerpo, 0 = fondo, suave en el contorno."""
+    return torch.sigmoid(((img - ref).abs().amax(1, keepdim=True) - umbral) / ancho)
+
+
+MARGEN_SILUETA = 0.04  # cuánto puede salirse el cambio del contorno del «antes» (fracción del lado)
+
+
+def limite_silueta(antes, margen=MARGEN_SILUETA):
+    """Dónde puede cambiar la foto: la silueta del «antes» agrandada un margen y con la orilla suave.
+    Si el fondo no es liso, toda la foto (no se puede saber dónde está la persona)."""
+    ref, liso = fondo(antes)
+    cuerpo = (silueta(antes, ref) > 0.5).float()
+    r = max(1, round(margen * antes.shape[-1]))
+    cuerpo = F.max_pool2d(cuerpo, 2 * r + 1, 1, r)
+    s = max(1, r // 2)
+    cuerpo = F.avg_pool2d(cuerpo, 2 * s + 1, 1, s, count_include_pad=False)
+    return torch.where(liso[:, None, None, None], cuerpo, torch.ones_like(cuerpo))
 
 
 def parametros(m):
@@ -249,4 +284,5 @@ def cargar(ruta, dispositivo="cpu"):
     m = crear(tipo, int(datos.get("base", 24)), arq)
     m.load_state_dict(datos["estado"])
     m.figura = bool(datos.get("figura", False))  # entrenado recortado a la figura (ver aplicar.py)
+    m.limite_silueta = bool(datos.get("limite_silueta", False))  # el cambio solo dentro de la silueta
     return m.to(dispositivo).eval(), datos

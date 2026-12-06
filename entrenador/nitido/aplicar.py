@@ -11,9 +11,13 @@ from .preparar import entrada_modelo, figura
 def correccion(net, rgb, lado, dispositivo):
     import torch
     x, (ar, iz, h, w) = entrada_modelo(rgb, lado)
+    from . import modelo as M
     with torch.no_grad():
         t = torch.from_numpy(x)[None].to(dispositivo)
-        c = net(t)[0].float().cpu().numpy().transpose(1, 2, 0)
+        c = net(t).float()
+        if getattr(net, "limite_silueta", False):
+            c = c * M.limite_silueta(t[:, :3].float())
+        c = c[0].cpu().numpy().transpose(1, 2, 0)
     return c[ar:ar + h, iz:iz + w]
 
 

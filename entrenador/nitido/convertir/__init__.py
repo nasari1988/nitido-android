@@ -15,6 +15,7 @@ from PIL import Image
 from .. import VERSION as VERSION_APP
 from . import epctx, sdk
 from .. import preparar
+from ..modelo import MARGEN_SILUETA
 
 NOMBRE = "mi_edicion"
 OPS_NPU = {"Conv", "Relu", "Resize", "Concat", "Add", "GlobalAveragePool", "Constant",
@@ -68,7 +69,8 @@ def exportar(ruta_pt, destino, lado):
     if dif > 1e-3:
         raise Paro(f"el ONNX no da lo mismo que el modelo de PyTorch (diferencia {dif:.4f})")
     return {"ops": sorted(ops), "dif_pytorch": dif, "vuelta": datos.get("vuelta"), "parecido": datos.get("parecido"),
-            "parametros": M.parametros(net), "figura": bool(getattr(net, "figura", False))}
+            "parametros": M.parametros(net), "figura": bool(getattr(net, "figura", False)),
+            "limite_silueta": bool(getattr(net, "limite_silueta", False))}
 
 
 def simular_cuantizado(onnx_path, sim_path, calib):
@@ -226,6 +228,10 @@ def convertir(carpeta_proyecto, avisar, paso=lambda clave, estado, texto="": Non
                          "como": "ver nitido/preparar.py figura() y nitido/aplicar.py: si el fondo es liso, recortar a "
                                 "la figura, aplicar ahí y pegar la corrección con la orilla difuminada"}
                         if exp["figura"] else {"modo": "foto completa"}),
+            "silueta": ({"limitar": True, "margen": MARGEN_SILUETA, "umbral": 0.08, "ancho": 0.02,
+                         "como": "ver nitido/modelo.py limite_silueta(): multiplicar la corrección por la silueta "
+                                "del antes agrandada; solo si el fondo es liso"}
+                        if exp.get("limite_silueta") else {"limitar": False}),
             "sdk": sdk.VERSION, "dsp_arch": sdk.DSP_ARCH, "soc_id": sdk.SOC_ID, "comparacion": comp,
             "nota_npu": "modelo chico: medir en el teléfono si conviene CPU o NPU" if macs < 5e8 else ""}
     epctx.crear(ctx_json, destino / f"{NOMBRE}_ctx.onnx", f"{NOMBRE}.bin", sdk.VERSION, extra=info)

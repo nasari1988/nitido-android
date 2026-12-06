@@ -22,7 +22,7 @@ from PIL import Image
 AJUSTES_TIPO = {"color": {},
                 "transformacion": {"lado": 512, "vueltas": 200, "lote": 1, "base": 64, "lr": 2e-4, "lr_juez": 2e-4,
                                    "peso_juez": 0.01, "calentamiento": 0.0, "peso_mse": 0.0, "peso_mse_juez": 0.0,
-                                   "silueta": 0.2, "decaimiento": "lineal", "recorte": 5.0,
+                                   "silueta": 0.2, "limitar_silueta": True, "decaimiento": "lineal", "recorte": 5.0,
                                    # de tu proyecto anterior: las zonas que cambian pesan 5 veces más,
                                    # aumentos geométricos leves y copia promediada (EMA)
                                    "peso_cambio": 4.0, "umbral_cambio": 0.05, "aumentos_leves": True,
@@ -30,7 +30,7 @@ AJUSTES_TIPO = {"color": {},
                                    # FP32: en la GTX 1650 (sin núcleos tensor) FP16 casi no acelera y aquí
                                    # producía valores inválidos (nan)
                                    "fp16": False}}
-AJUSTES_BASE = {"peso_mse": 10.0, "peso_mse_juez": 2.0, "silueta": 0.0, "decaimiento": "coseno", "peso_cambio": 0.0, "umbral_cambio": 0.05, "aumentos_leves": False, "ema": 0.0,
+AJUSTES_BASE = {"limitar_silueta": False, "peso_mse": 10.0, "peso_mse_juez": 2.0, "silueta": 0.0, "decaimiento": "coseno", "peso_cambio": 0.0, "umbral_cambio": 0.05, "aumentos_leves": False, "ema": 0.0,
                 "tipo": "color", "fp16": True, "lado": 768, "vueltas": 80, "lote": 4, "base": 24, "lr": 5e-4, "recorte": 0.5, "espejo": True, "giros": True,
                 "usar_cpu": False, "semilla": 7}
 
@@ -58,6 +58,12 @@ def aumento_leve(a, d, m):
         gris = x.mean(2, keepdims=True)
         x = np.clip(gris + (x - gris) * sat, 0, 255).astype(np.uint8)
         return cv2.GaussianBlur(x, (3, 3), 0.6) if desenfoque else x
+    # recorte aleatorio de hasta 5 % en cada orilla y vuelta al tamaño (como «random_crop» de tu proyecto)
+    iz, ar = random.randint(0, int(w * 0.05)), random.randint(0, int(h * 0.05))
+    de, ab = w - random.randint(0, int(w * 0.05)), h - random.randint(0, int(h * 0.05))
+    a = cv2.resize(a[ar:ab, iz:de], (w, h), interpolation=cv2.INTER_LINEAR)
+    d = cv2.resize(d[ar:ab, iz:de], (w, h), interpolation=cv2.INTER_LINEAR)
+    m = cv2.resize(m[ar:ab, iz:de], (w, h), interpolation=cv2.INTER_NEAREST)
     return tono(a), tono(d), m
 
 
@@ -112,30 +118,14 @@ def zona_cambio(antes, despues, umbral, ensanche=15):
     return F.max_pool2d(zona, ensanche, stride=1, padding=ensanche // 2)
 
 
-def _fondo(antes):
-    """Color del fondo (la mediana de la orilla del cuadro) y si es liso (≥ 80 % de la orilla parecida)."""
-    import torch
-    orilla = torch.cat([antes[:, :, :4].flatten(2), antes[:, :, -4:].flatten(2),
-                        antes[:, :, :, :4].flatten(2), antes[:, :, :, -4:].flatten(2)], 2)
-    ref = orilla.median(2).values[..., None, None]
-    liso = ((orilla - ref[..., 0]).abs().amax(1) < 0.08).float().mean(1) >= 0.8
-    return ref, liso
-
-
-def silueta(img, ref, umbral=0.08, ancho=0.02):
-    """De tu proyecto anterior (mascara_cuerpo): 1 = cuerpo, 0 = fondo, suave en el contorno.
-    Allá el fondo era blanco; aquí es el color de la orilla de la foto."""
-    import torch
-    return torch.sigmoid(((img - ref).abs().amax(1, keepdim=True) - umbral) / ancho)
-
-
 def perdida_silueta(pred, objetivo, antes, m):
     """Que el contorno del cuerpo coincida con tu «después». Solo en fotos con fondo liso."""
-    ref, liso = _fondo(antes)
+    from . import modelo as M
+    ref, liso = M.fondo(antes)
     if not bool(liso.any()):
         return pred.new_zeros(())
     k = liso.float()[:, None, None, None] * m
-    return ((silueta(pred, ref) - silueta(objetivo, ref)).abs() * k).sum() / k.sum().clamp(min=1)
+    return ((M.silueta(pred, ref) - M.silueta(objetivo, ref)).abs() * k).sum() / k.sum().clamp(min=1)
 
 
 def parecido(pred, antes, despues, m):
@@ -261,6 +251,21 @@ def _entrenar(carpeta, aj, salida, ordenes, reanudar):
     if con_figura:
         log(f"recortado a la figura en {sum(1 for e in buenos if e.get('figura'))} de {len(buenos)} pares "
             "(fondo liso, como el modo «figura» de tu proyecto anterior)")
+    if aj["limitar_silueta"]:
+        # cuánto de tus cambios cae fuera de la silueta del «antes» (+ margen): eso no se podría aprender
+        fuera_n, total_n, lisos = 0.0, 0.0, 0
+        with torch.no_grad():
+            for i in range(len(ds_vistos)):
+                t = ds_vistos[i][None]
+                ref, liso = M.fondo(t[:, :3])
+                lisos += int(liso.sum())
+                z = zona_cambio(t[:, :3], t[:, 3:6], aj["umbral_cambio"]) * t[:, 6:7]
+                fuera_n += float((z * (1 - M.limite_silueta(t[:, :3]))).sum())
+                total_n += float(z.sum())
+        pct = 100 * fuera_n / max(1.0, total_n)
+        log(f"cambios delimitados a la silueta (margen {M.MARGEN_SILUETA * 100:.0f} %): el fondo no se toca · "
+            f"fondo liso en {lisos} de {len(ds_vistos)} pares de muestra · {pct:.1f} % de tus cambios cae fuera"
+            + (" — es mucho: avísame para agrandar el margen" if pct > 10 else ""))
     if aj["silueta"]:
         log("silueta: el contorno del cuerpo debe coincidir con tu «después» (en fotos con fondo liso)")
     if aj["peso_cambio"]:
@@ -371,7 +376,10 @@ def _entrenar(carpeta, aj, salida, ordenes, reanudar):
                 with torch.autocast("cuda", dtype=torch.float16, enabled=amp["si"]):
                     # sin recortar a 0–1 aquí: el recorte frena el aprendizaje (solo se recorta al aplicar)
                     # L1 + MSE: el MSE saca al modelo de «no cambiar nada» mucho más rápido que L1 solo
-                    pred = x[:, :3] + net(x).float()
+                    corr = net(x).float()
+                    if aj["limitar_silueta"]:
+                        corr = corr * M.limite_silueta(x[:, :3])
+                    pred = x[:, :3] + corr
                     if aj["peso_cambio"]:
                         w = (1 + aj["peso_cambio"] * zona_cambio(x[:, :3], objetivo, aj["umbral_cambio"])) * m
                         err, n = (pred - objetivo) * w, (w.sum() * 3).clamp(min=1)
@@ -476,7 +484,8 @@ def _entrenar(carpeta, aj, salida, ordenes, reanudar):
                 for i in range(len(conjunto)):
                     t = conjunto[i][None].to(disp)
                     x, objetivo, m = torch.cat([t[:, :3], t[:, 6:7]], 1), t[:, 3:6], t[:, 6:7]
-                    pred = M.aplicar_correccion(x, modelo_eval(x)).float()
+                    lim = M.limite_silueta(x[:, :3].float()) if aj["limitar_silueta"] else None
+                    pred = M.aplicar_correccion(x[:, :3].float(), modelo_eval(x).float(), lim)
                     if aj["peso_cambio"]:
                         m = m * zona_cambio(x[:, :3], objetivo, aj["umbral_cambio"])
                     p_i = parecido(pred, x[:, :3].float(), objetivo, m)
@@ -498,7 +507,8 @@ def _entrenar(carpeta, aj, salida, ordenes, reanudar):
         if es_mejor:
             mejor = p
             M.guardar(dir_modelo / "mejor.pt", modelo_eval, {"vuelta": v, "parecido": p, "lado": aj["lado"],
-                                                             "figura": con_figura})
+                                                             "figura": con_figura,
+                                                             "limite_silueta": aj["limitar_silueta"]})
         guardar_ultima(v)
         (dir_modelo / "historial.json").write_text(json.dumps({"parecido": historial, "mejor": mejor}), encoding="utf-8")
         sched.step()
