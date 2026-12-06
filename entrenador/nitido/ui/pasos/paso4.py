@@ -229,6 +229,8 @@ class Paso4(QWidget):
         if self.aplicador is not None:
             self.aplicador.wait()  # sin límite: soltarlo mientras corre cierra la app
         self.aplicador = None
+        from ... import instalar
+        instalar.soltar_memoria_tarjeta()
         if self.hay_modelo():
             import json
             try:

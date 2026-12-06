@@ -66,6 +66,7 @@ class Ventana(QMainWindow):
         p1, p2, p3, p4, p5 = self.pasos
         p1.preparados.connect(lambda idx: (p3.poner_indice(idx), self.ir_a(self.pila.currentIndex() + 1, guardar=False)))
         p3.estado_cambio.connect(self._estado_entreno)
+        p3.antes_de_entrenar = p4.modelo_cambio  # suelta el modelo que el paso 4 tenga en la tarjeta
         p3.modelo_nuevo.connect(lambda: (p4.modelo_cambio(), p5.actualizar(), self.ir_a(self.pila.currentIndex() + 1, guardar=False)))
         self.lateral.elegir_paso.connect(self.ir_a)
         self.lateral.cambiar_proyecto.connect(self._menu_cambiar)
@@ -280,7 +281,7 @@ class Ventana(QMainWindow):
             b = QPushButton()
             b.setCheckable(True)
             b.setMinimumSize(250, 92)
-            b.setStyleSheet("QPushButton{text-align:left;padding:0;min-height:96px}"
+            b.setStyleSheet("QPushButton{text-align:left;padding:0;min-height:124px}"
                             "QPushButton:checked{border:2px solid #0B7A67;background:#E3F4F0}")
             vb = QVBoxLayout(b)
             vb.setContentsMargins(14, 10, 14, 10)

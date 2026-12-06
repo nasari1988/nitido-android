@@ -357,6 +357,8 @@ def correr(avisar=lambda tipo, datos: None, con_sdk=True, vueltas=120):
                     continue
             else:
                 res.append(f"transformación {lado}: no cabe ni con lote 1")
+        del g, j, og, oj
+        instalar.soltar_memoria_tarjeta()
         cfg = rutas.leer_config()
         cfg["rendimiento"] = medidas  # para estimar cuánto tarda un entrenamiento antes de iniciarlo
         rutas.guardar_config(cfg)
@@ -367,6 +369,7 @@ def correr(avisar=lambda tipo, datos: None, con_sdk=True, vueltas=120):
 
 
 def _terminar(pr, tmp, avisar):
+    instalar.soltar_memoria_tarjeta()
     rutas.REGISTROS.mkdir(parents=True, exist_ok=True)
     fecha = time.strftime("%Y%m%d-%H%M%S")
     nv = sistema.nvidia()

@@ -68,3 +68,14 @@ def marca_vigente():
 def escribir_marca(datos):
     datos = dict(datos, huella=huella(), fecha=time.strftime("%Y-%m-%d %H:%M"))
     rutas.MARCA.write_text(json.dumps(datos, indent=2, ensure_ascii=False), encoding="utf-8")
+
+
+def soltar_memoria_tarjeta():
+    """PyTorch deja reservada la memoria de la tarjeta aunque ya no la use. Antes de entrenar (otro proceso)
+    se libera la que tenga este proceso; si no, el entrenamiento cree que no cabe."""
+    import gc
+    import sys
+    gc.collect()
+    torch = sys.modules.get("torch")
+    if torch is not None and torch.cuda.is_available() and torch.cuda.is_initialized():
+        torch.cuda.empty_cache()

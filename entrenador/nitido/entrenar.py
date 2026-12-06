@@ -118,6 +118,9 @@ def _entrenar(carpeta, aj, salida, ordenes, reanudar):
     disp = torch.device("cuda" if cuda else "cpu")
     if not cuda:
         torch.set_num_threads(max(1, (os.cpu_count() or 2) - 1))
+    if cuda:
+        libre, total = torch.cuda.mem_get_info()
+        log(f"memoria de la tarjeta libre al empezar: {libre / 1e9:.1f} de {total / 1e9:.1f} GB")
     log(f"entrenando en {'la tarjeta: ' + torch.cuda.get_device_name(0) if cuda else 'el procesador'} · "
         f"{len(entreno)} pares para entrenar, {len(prueba)} para medir · {aj['lado']}×{aj['lado']}")
 
@@ -305,7 +308,10 @@ def _entrenar(carpeta, aj, salida, ordenes, reanudar):
             if cuda:
                 torch.cuda.empty_cache()
             if lote <= 1:
-                raise RuntimeError("no cabe ni con lote 1: baja el tamaño de trabajo en Entrenamiento › Ajustes")
+                libre = f" (libres: {torch.cuda.mem_get_info()[0] / 1e9:.1f} GB)" if cuda else ""
+                raise RuntimeError("no cabe ni con lote 1" + libre + ". Si acabas de correr la autoprueba u otro programa "
+                                   "usa la tarjeta, cierra y vuelve a abrir el Entrenador; si no, baja el tamaño de "
+                                   "trabajo en Entrenamiento › Ajustes avanzados")
             lote = max(1, lote // 2)
             log(f"memoria llena → bajo el lote a {lote} y repito la vuelta {v + 1}")
             salida.put({"tipo": "lote", "lote": lote})

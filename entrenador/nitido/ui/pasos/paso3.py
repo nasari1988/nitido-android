@@ -261,6 +261,9 @@ class Paso3(QWidget):
         aj = dict(self.p.entreno, espejo=self.p.aumentos.get("espejo", True), giros=self.p.aumentos.get("giros", True),
                   usar_cpu=bool(cfg.get("usar_cpu")))
         aj.update(ajustes_extra or {})
+        self.antes_de_entrenar()  # la ventana suelta la memoria de la tarjeta que tenga (prueba, autoprueba)
+        from ... import instalar
+        instalar.soltar_memoria_tarjeta()
         ctx = mp.get_context("spawn")
         self.q, self.ordenes = ctx.Queue(), ctx.Queue()
         from ... import entrenar
@@ -274,6 +277,8 @@ class Paso3(QWidget):
         self._log(("reanudando" if reanudar else "iniciando") + f" entrenamiento ({aj['lado']}×{aj['lado']}, "
                   f"{aj['vueltas']} vueltas)")
         self._poner_estado("entrenando")
+
+    antes_de_entrenar = staticmethod(lambda: None)  # la ventana lo conecta (suelta el modelo del paso 4)
 
     def pausar(self):
         if self.proc is not None and self.estado == "entrenando":
