@@ -20,10 +20,15 @@ from PIL import Image
 AJUSTES_TIPO = {"color": {},
                 "transformacion": {"lado": 512, "vueltas": 200, "lote": 2, "base": 32, "lr": 2e-4, "lr_juez": 2e-4,
                                    "peso_juez": 0.02, "calentamiento": 0.1,
+                                   # de tu proyecto anterior: las zonas que cambian pesan 5 veces más,
+                                   # aumentos geométricos leves y copia promediada (EMA)
+                                   "peso_cambio": 4.0, "umbral_cambio": 0.05, "aumentos_leves": True,
+                                   "ema": 0.999,
                                    # FP32: en la GTX 1650 (sin núcleos tensor) FP16 casi no acelera y aquí
                                    # producía valores inválidos (nan)
                                    "fp16": False}}
-AJUSTES_BASE = {"tipo": "color", "fp16": True, "lado": 768, "vueltas": 80, "lote": 4, "base": 24, "lr": 5e-4, "recorte": 0.5, "espejo": True, "giros": True,
+AJUSTES_BASE = {"peso_cambio": 0.0, "umbral_cambio": 0.05, "aumentos_leves": False, "ema": 0.0,
+                "tipo": "color", "fp16": True, "lado": 768, "vueltas": 80, "lote": 4, "base": 24, "lr": 5e-4, "recorte": 0.5, "espejo": True, "giros": True,
                 "usar_cpu": False, "semilla": 7}
 
 
@@ -31,10 +36,27 @@ def _cargar_png(ruta):
     return np.asarray(Image.open(ruta))
 
 
+def aumento_leve(a, d, m):
+    """Como en tu proyecto anterior, igual para el antes y el después: giro ±5°, escala ±5 %, desplazamiento
+    ±3 % y brillo/contraste ±10 %. Lo que entra por las orillas al mover queda fuera de la máscara (no cuenta)."""
+    import cv2
+    h, w = a.shape[:2]
+    M = cv2.getRotationMatrix2D((w / 2, h / 2), random.uniform(-5, 5), random.uniform(0.95, 1.05))
+    M[:, 2] += (random.uniform(-0.03, 0.03) * w, random.uniform(-0.03, 0.03) * h)
+    a = cv2.warpAffine(a, M, (w, h), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+    d = cv2.warpAffine(d, M, (w, h), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+    m = cv2.warpAffine(m, M, (w, h), flags=cv2.INTER_NEAREST, borderMode=cv2.BORDER_CONSTANT, borderValue=0)
+    brillo, contraste = random.uniform(-0.1, 0.1) * 255, random.uniform(0.9, 1.1)
+    a = np.clip((a.astype(np.float32) - 128) * contraste + 128 + brillo, 0, 255).astype(np.uint8)
+    d = np.clip((d.astype(np.float32) - 128) * contraste + 128 + brillo, 0, 255).astype(np.uint8)
+    return a, d, m
+
+
 class _Pares:
-    def __init__(self, carpeta, entradas, espejo, giros, aumentar):
+    def __init__(self, carpeta, entradas, espejo, giros, aumentar, leves=False):
         self.carpeta, self.entradas = Path(carpeta), entradas
         self.espejo, self.giros, self.aumentar = espejo, giros, aumentar
+        self.leves = leves and aumentar
 
         self.variantes = (2 if (espejo and aumentar) else 1) * (4 if (giros and aumentar) else 1)
 
@@ -50,6 +72,8 @@ class _Pares:
         a = _cargar_png(self.carpeta / f"{c}_a.png")
         d = _cargar_png(self.carpeta / f"{c}_d.png")
         m = _cargar_png(self.carpeta / f"{c}_m.png")
+        if self.leves:
+            a, d, m = aumento_leve(a, d, m)
         t = torch.from_numpy(np.concatenate([a, d, m[..., None]], 2)).permute(2, 0, 1).float() / 255
         if self.variantes > 1:
             espejo, giro = divmod(var, 4) if self.giros and self.espejo else \
@@ -71,9 +95,18 @@ def _png(t):
     return b.getvalue()
 
 
+def zona_cambio(antes, despues, umbral, ensanche=15):
+    """1 donde el antes y el después difieren (ensanchada unos píxeles para incluir los bordes), 0 en lo demás."""
+    import torch.nn.functional as F
+    dif = (despues.float() - antes.float()).abs().mean(1, keepdim=True)
+    zona = (dif > umbral).float()
+    return F.max_pool2d(zona, ensanche, stride=1, padding=ensanche // 2)
+
+
 def parecido(pred, antes, despues, m):
     """Cuánto de tu edición reproduce el modelo, en %: 0 = deja la foto como estaba,
-    100 = igual a tu «después». Solo dentro de la foto (sin relleno). None si el par casi no cambió."""
+    100 = igual a tu «después». Dentro de la máscara que se le pase (foto sin relleno, o solo la zona que
+    cambias). None si ahí casi no hubo cambio."""
     n = (m.sum() * 3).clamp(min=1)
     err_modelo = ((pred - despues).abs() * m).sum() / n
     err_sin_tocar = ((antes - despues).abs() * m).sum() / n
@@ -171,8 +204,36 @@ def _entrenar(carpeta, aj, salida, ordenes, reanudar):
     for _ in range(vuelta0):
         sched.step()
 
-    ds = _Pares(carpeta / "preparados", entreno, aj["espejo"], aj["giros"], True)
+    ds = _Pares(carpeta / "preparados", entreno, aj["espejo"], aj["giros"], True, leves=aj["aumentos_leves"])
     ds_prueba = _Pares(carpeta / "preparados", prueba, False, False, False)
+    # unos pares de entrenamiento sin aumentos: si aquí sube y en los reservados no, el modelo memoriza
+    ds_vistos = _Pares(carpeta / "preparados", entreno[:: max(1, len(entreno) // 8)][:8], False, False, False)
+    if aj["aumentos_leves"]:
+        log("aumentos leves: giro ±5°, escala ±5 %, desplazamiento ±3 %, brillo ±10 % (iguales en antes y después)")
+    if aj["peso_cambio"]:
+        log(f"las zonas que cambias pesan {1 + aj['peso_cambio']:.0f} veces más; el parecido se mide en esas zonas")
+
+    # copia promediada (EMA), como en tu proyecto anterior: es la que se mide, se guarda y viaja al teléfono
+    ema_net = None
+    if aj["ema"]:
+        import copy
+        ema_net = copy.deepcopy(net).eval()
+        for q in ema_net.parameters():
+            q.requires_grad_(False)
+        if reanudar and ultima.exists():
+            d_ema = torch.load(ultima, map_location=disp, weights_only=True).get("ema")
+            if d_ema and all(torch.isfinite(q).all() for q in d_ema.values() if q.is_floating_point()):
+                ema_net.load_state_dict(d_ema)
+    pasos_ema = [0]
+
+    def actualizar_ema():
+        if ema_net is None:
+            return
+        pasos_ema[0] += 1
+        dec = min(aj["ema"], (1 + pasos_ema[0]) / (10 + pasos_ema[0]))
+        with torch.no_grad():
+            for pe, pn in zip(ema_net.parameters(), net.parameters()):
+                pe.mul_(dec).add_(pn.detach(), alpha=1 - dec)
     forzar_oom = os.environ.get("NITIDO_FORZAR_OOM") == "1"
     # prueba: los primeros 10 pasos dan nan (solo con media precisión) para comprobar el cambio a FP32
     forzar_nan = 10 if (os.environ.get("NITIDO_FORZAR_NAN") == "1" and amp["si"]) else 0
@@ -192,6 +253,8 @@ def _entrenar(carpeta, aj, salida, ordenes, reanudar):
                  "mejor": mejor, "historial": historial, "lote": lote, "lado": aj["lado"]}
         if gan:
             extra.update(juez=juez.state_dict(), opt_juez=opt_j.state_dict())
+        if ema_net is not None:
+            extra["ema"] = ema_net.state_dict()
         M.guardar(ultima, net, extra)
 
     def revisar_ordenes(v):
@@ -256,7 +319,11 @@ def _entrenar(carpeta, aj, salida, ordenes, reanudar):
                     # sin recortar a 0–1 aquí: el recorte frena el aprendizaje (solo se recorta al aplicar)
                     # L1 + MSE: el MSE saca al modelo de «no cambiar nada» mucho más rápido que L1 solo
                     pred = x[:, :3] + net(x).float()
-                    err, n = (pred - objetivo) * m, (m.sum() * 3).clamp(min=1)
+                    if aj["peso_cambio"]:
+                        w = (1 + aj["peso_cambio"] * zona_cambio(x[:, :3], objetivo, aj["umbral_cambio"])) * m
+                        err, n = (pred - objetivo) * w, (w.sum() * 3).clamp(min=1)
+                    else:
+                        err, n = (pred - objetivo) * m, (m.sum() * 3).clamp(min=1)
                     # con juez, poco MSE: mucho empuja hacia un «promedio» borroso, pero algo evita volver a
                     # atorarse en «no cambiar nada»
                     perdida = err.abs().sum() / n + (2 if con_juez else 10) * (err ** 2).sum() / n
@@ -288,6 +355,7 @@ def _entrenar(carpeta, aj, salida, ordenes, reanudar):
                 torch.nn.utils.clip_grad_norm_(net.parameters(), aj["recorte"])
                 escala.step(opt)
                 escala.update()
+                actualizar_ema()
                 if con_juez:  # el juez aprende después del generador (si no, se cruzan los cálculos)
                     with torch.autocast("cuda", dtype=torch.float16, enabled=amp["si"]):
                         real = juez(x, objetivo).float()
@@ -333,32 +401,42 @@ def _entrenar(carpeta, aj, salida, ordenes, reanudar):
                 opt.state.clear()
             continue
 
-        # medir el parecido con los pares reservados
+        if ema_net is not None and not all(torch.isfinite(q).all() for q in ema_net.parameters()):
+            ema_net.load_state_dict(net.state_dict())
+        # medir el parecido con los pares reservados (y con unos de entrenamiento, para el diagnóstico)
         net.eval()
-        vals, ejemplo = [], None
-        with torch.no_grad(), torch.autocast("cuda", dtype=torch.float16, enabled=amp["si"]):
-            for i in range(len(ds_prueba)):
-                t = ds_prueba[i][None].to(disp)
-                x, objetivo, m = torch.cat([t[:, :3], t[:, 6:7]], 1), t[:, 3:6], t[:, 6:7]
-                pred = M.aplicar_correccion(x, net(x)).float()
-                p_i = parecido(pred, x[:, :3].float(), objetivo, m)
-                if p_i is not None:
-                    vals.append(p_i)
-                if ejemplo is None:
-                    ejemplo = (x[0, :3].float(), objetivo[0], pred[0])
-        vals = [q for q in vals if math.isfinite(q)]
-        p = float(np.mean(vals)) if vals else 0.0
+        modelo_eval = ema_net if ema_net is not None else net
+
+        def medir(conjunto, con_ejemplo=False):
+            vals, ej = [], None
+            with torch.no_grad(), torch.autocast("cuda", dtype=torch.float16, enabled=amp["si"]):
+                for i in range(len(conjunto)):
+                    t = conjunto[i][None].to(disp)
+                    x, objetivo, m = torch.cat([t[:, :3], t[:, 6:7]], 1), t[:, 3:6], t[:, 6:7]
+                    pred = M.aplicar_correccion(x, modelo_eval(x)).float()
+                    if aj["peso_cambio"]:
+                        m = m * zona_cambio(x[:, :3], objetivo, aj["umbral_cambio"])
+                    p_i = parecido(pred, x[:, :3].float(), objetivo, m)
+                    if p_i is not None and math.isfinite(p_i):
+                        vals.append(p_i)
+                    if con_ejemplo and ej is None:
+                        ej = (x[0, :3].float(), objetivo[0], pred[0])
+            return (float(np.mean(vals)) if vals else 0.0), ej
+
+        p, ejemplo = medir(ds_prueba, True)
+        p_vistos, _ = medir(ds_vistos)
         historial.append(round(p, 3))
         es_mejor = p > mejor
         if es_mejor:
             mejor = p
-            M.guardar(dir_modelo / "mejor.pt", net, {"vuelta": v, "parecido": p, "lado": aj["lado"]})
+            M.guardar(dir_modelo / "mejor.pt", modelo_eval, {"vuelta": v, "parecido": p, "lado": aj["lado"]})
         guardar_ultima(v)
         (dir_modelo / "historial.json").write_text(json.dumps({"parecido": historial, "mejor": mejor}), encoding="utf-8")
         sched.step()
         salida.put({"tipo": "vuelta", "vuelta": v + 1, "parecido": p, "mejor": mejor, "es_mejor": es_mejor,
                     "historial": historial})
         salida.put({"tipo": "ejemplo", "vuelta": v + 1, "png": [_png(z) for z in ejemplo]})
-        log(f"vuelta {v + 1}: parecido {p:.2f} %" + (" · nueva mejor, guardada" if es_mejor else f" (mejor {mejor:.2f} %)"))
+        log(f"vuelta {v + 1}: parecido {p:.2f} %" + (" · nueva mejor, guardada" if es_mejor else f" (mejor {mejor:.2f} %)")
+            + f" · en tus pares de entrenamiento: {p_vistos:.1f} %")
         v += 1
     salida.put({"tipo": "fin", "motivo": "terminado", "mejor": mejor})

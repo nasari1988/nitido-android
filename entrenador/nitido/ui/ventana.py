@@ -306,7 +306,8 @@ class Ventana(QMainWindow):
         f.addRow("Lote inicial:", lote)
         f.addRow("Tamaño del modelo:", base)
         TAMANOS = {"color": ((16, "Chico (más rápido)"), (24, "Normal"), (32, "Grande (más detalle, más lento)")),
-                   "transformacion": ((24, "Chico (más rápido)"), (32, "Normal"), (48, "Grande (más detalle, más lento)"))}
+                   "transformacion": ((24, "Chico (más rápido)"), (32, "Normal"), (48, "Grande (más detalle, más lento)"),
+                                      (64, "Muy grande (como tu proyecto anterior; lote 1)"))}
         SUGERIDO = {"color": {"lado": 768, "vueltas": 80, "lote": 4, "base": 24},
                     "transformacion": {"lado": 512, "vueltas": 200, "lote": 2, "base": 32}}
 
