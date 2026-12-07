@@ -71,6 +71,7 @@ def exportar(ruta_pt, destino, lado):
     return {"ops": sorted(ops), "dif_pytorch": dif, "vuelta": datos.get("vuelta"), "parecido": datos.get("parecido"),
             "parametros": M.parametros(net), "figura": bool(getattr(net, "figura", False)),
             "limite_silueta": bool(getattr(net, "limite_silueta", False)),
+            "margen_silueta": float(getattr(net, "margen_silueta", MARGEN_SILUETA)),
             "persona": bool(getattr(net, "persona", False))}
 
 
@@ -229,7 +230,7 @@ def convertir(carpeta_proyecto, avisar, paso=lambda clave, estado, texto="": Non
                          "como": "ver nitido/preparar.py figura() y nitido/aplicar.py: si el fondo es liso, recortar a "
                                 "la figura, aplicar ahí y pegar la corrección con la orilla difuminada"}
                         if exp["figura"] else {"modo": "foto completa"}),
-            "silueta": ({"limitar": True, "margen": MARGEN_SILUETA, "umbral": 0.08, "ancho": 0.02,
+            "silueta": ({"limitar": True, "margen": exp["margen_silueta"], "umbral": 0.08, "ancho": 0.02,
                          "como": "ver nitido/modelo.py limite_silueta(): multiplicar la corrección por la silueta "
                                 "del antes agrandada; solo si el fondo es liso"}
                         if exp.get("limite_silueta") else {"limitar": False}),

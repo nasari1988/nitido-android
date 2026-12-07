@@ -30,7 +30,7 @@ AJUSTES_TIPO = {"color": {},
                                    # FP32: en la GTX 1650 (sin núcleos tensor) FP16 casi no acelera y aquí
                                    # producía valores inválidos (nan)
                                    "fp16": False}}
-AJUSTES_BASE = {"limitar_silueta": False, "peso_mse": 10.0, "peso_mse_juez": 2.0, "silueta": 0.0, "decaimiento": "coseno", "peso_cambio": 0.0, "umbral_cambio": 0.05, "aumentos_leves": False, "ema": 0.0,
+AJUSTES_BASE = {"limitar_silueta": False, "margen_silueta": 0.04, "peso_mse": 10.0, "peso_mse_juez": 2.0, "silueta": 0.0, "decaimiento": "coseno", "peso_cambio": 0.0, "umbral_cambio": 0.05, "aumentos_leves": False, "ema": 0.0,
                 "tipo": "color", "fp16": True, "lado": 768, "vueltas": 80, "lote": 4, "base": 24, "lr": 5e-4, "recorte": 0.5, "espejo": True, "giros": True,
                 "usar_cpu": False, "semilla": 7}
 
@@ -244,6 +244,9 @@ def _entrenar(carpeta, aj, salida, ordenes, reanudar):
                 opt_j.state.clear()
         else:
             log(f"reanudando desde la vuelta {vuelta0} (mejor hasta ahora: {mejor:.2f} %)")
+    import warnings
+    # el juez descansa las primeras vueltas: PyTorch avisa que su tasa avanza sin pasos; es a propósito
+    warnings.filterwarnings("ignore", message="Detected call of `lr_scheduler.step()` before")
     if aj["decaimiento"] == "lineal":  # como en tu proyecto anterior: fija la 1.ª mitad, baja en línea la 2.ª
         mitad = max(1, aj["vueltas"] // 2)
         factor = lambda e: max(0.0, 1.0 - (e - mitad) / float(aj["vueltas"] - mitad + 1)) if e >= mitad else 1.0  # noqa: E731
@@ -267,20 +270,32 @@ def _entrenar(carpeta, aj, salida, ordenes, reanudar):
         log(f"recortado a la figura en {sum(1 for e in buenos if e.get('figura'))} de {len(buenos)} pares "
             "(como el modo «figura» de tu proyecto anterior)")
     if aj["limitar_silueta"]:
-        # cuánto de tus cambios cae fuera de la silueta del «antes» (+ margen): eso no se podría aprender
-        fuera_n, total_n, lisos = 0.0, 0.0, 0
+        # el margen se elige solo: el más chico que deja dentro casi todos tus cambios (≤ 5 % fuera).
+        # Lo que quede fuera del límite el modelo no lo puede aprender.
+        margenes = (0.04, 0.08, 0.12, 0.16, 0.20)
+        fuera_n, total_n, lisos = [0.0] * len(margenes), 0.0, 0
         with torch.no_grad():
             for i in range(len(ds_vistos)):
                 t = ds_vistos[i][None]
                 ref, liso = M.fondo(t[:, :3])
                 lisos += int(bool(liso.any()) or float(t[:, 7].min()) >= 0)
                 z = zona_cambio(t[:, :3], t[:, 3:6], aj["umbral_cambio"]) * t[:, 6:7]
-                fuera_n += float((z * (1 - M.limite_silueta(t[:, :3], t[:, 7:8]))).sum())
                 total_n += float(z.sum())
-        pct = 100 * fuera_n / max(1.0, total_n)
-        log(f"cambios delimitados a la silueta (margen {M.MARGEN_SILUETA * 100:.0f} %): el fondo no se toca · "
-            f"persona ubicada en {lisos} de {len(ds_vistos)} pares de muestra · {pct:.1f} % de tus cambios cae fuera"
-            + (" — es mucho: avísame para agrandar el margen" if pct > 10 else ""))
+                for k, mg in enumerate(margenes):
+                    fuera_n[k] += float((z * (1 - M.limite_silueta(t[:, :3], t[:, 7:8], mg))).sum())
+        pcts = [100 * f / max(1.0, total_n) for f in fuera_n]
+        detalle = " · ".join(f"{mg * 100:.0f} %: {p_:.1f} % fuera" for mg, p_ in zip(margenes, pcts))
+        elegido = next((mg for mg, p_ in zip(margenes, pcts) if p_ <= 5), None)
+        if elegido is None and pcts[-1] <= 10:
+            elegido = margenes[-1]
+        if elegido is None:
+            aj["limitar_silueta"] = False
+            log(f"silueta: tus cambios se salen mucho del contorno de la persona ({detalle}); "
+                "no limito el cambio a la silueta para no cortar tu edición")
+        else:
+            aj["margen_silueta"] = elegido
+            log(f"cambios delimitados a la silueta con margen {elegido * 100:.0f} % (elegido solo: {detalle}) · "
+                f"persona ubicada en {lisos} de {len(ds_vistos)} pares de muestra · el fondo lejano no se toca")
     if aj["silueta"]:
         log("silueta: el contorno del cuerpo debe coincidir con tu «después» (en fotos con fondo liso)")
     if aj["peso_cambio"]:
@@ -393,7 +408,7 @@ def _entrenar(carpeta, aj, salida, ordenes, reanudar):
                     # L1 + MSE: el MSE saca al modelo de «no cambiar nada» mucho más rápido que L1 solo
                     corr = net(x).float()
                     if aj["limitar_silueta"]:
-                        corr = corr * M.limite_silueta(x[:, :3], pers)
+                        corr = corr * M.limite_silueta(x[:, :3], pers, aj["margen_silueta"])
                     pred = x[:, :3] + corr
                     if aj["peso_cambio"]:
                         w = (1 + aj["peso_cambio"] * zona_cambio(x[:, :3], objetivo, aj["umbral_cambio"])) * m
@@ -499,7 +514,8 @@ def _entrenar(carpeta, aj, salida, ordenes, reanudar):
                 for i in range(len(conjunto)):
                     t = conjunto[i][None].to(disp)
                     x, objetivo, m = torch.cat([t[:, :3], t[:, 6:7]], 1), t[:, 3:6], t[:, 6:7]
-                    lim = M.limite_silueta(x[:, :3].float(), t[:, 7:8].float()) if aj["limitar_silueta"] else None
+                    lim = (M.limite_silueta(x[:, :3].float(), t[:, 7:8].float(), aj["margen_silueta"])
+                           if aj["limitar_silueta"] else None)
                     pred = M.aplicar_correccion(x[:, :3].float(), modelo_eval(x).float(), lim)
                     if aj["peso_cambio"]:
                         m = m * zona_cambio(x[:, :3], objetivo, aj["umbral_cambio"])
@@ -524,6 +540,7 @@ def _entrenar(carpeta, aj, salida, ordenes, reanudar):
             M.guardar(dir_modelo / "mejor.pt", modelo_eval, {"vuelta": v, "parecido": p, "lado": aj["lado"],
                                                              "figura": con_figura,
                                                              "limite_silueta": aj["limitar_silueta"],
+                                                             "margen_silueta": aj["margen_silueta"],
                                                              "persona": con_persona})
         guardar_ultima(v)
         (dir_modelo / "historial.json").write_text(json.dumps({"parecido": historial, "mejor": mejor}), encoding="utf-8")

@@ -290,5 +290,6 @@ def cargar(ruta, dispositivo="cpu"):
     m.load_state_dict(datos["estado"])
     m.figura = bool(datos.get("figura", False))  # entrenado recortado a la figura (ver aplicar.py)
     m.limite_silueta = bool(datos.get("limite_silueta", False))  # el cambio solo dentro de la silueta
+    m.margen_silueta = float(datos.get("margen_silueta", MARGEN_SILUETA))
     m.persona = bool(datos.get("persona", False))  # entrenado con la persona de MediaPipe
     return m.to(dispositivo).eval(), datos

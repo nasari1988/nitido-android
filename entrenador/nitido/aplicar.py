@@ -34,7 +34,7 @@ def correccion(net, rgb, lado, dispositivo, pers=None):
                 p.zero_()
                 chica = cv2.resize(pers.astype(np.float32), (w, h), interpolation=cv2.INTER_LINEAR)
                 p[0, 0, ar:ar + h, iz:iz + w] = torch.from_numpy(chica).to(t.device)
-            c = c * M.limite_silueta(t[:, :3].float(), p)
+            c = c * M.limite_silueta(t[:, :3].float(), p, getattr(net, "margen_silueta", M.MARGEN_SILUETA))
         c = c[0].cpu().numpy().transpose(1, 2, 0)
     return c[ar:ar + h, iz:iz + w]
 
