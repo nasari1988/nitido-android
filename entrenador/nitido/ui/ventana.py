@@ -273,26 +273,53 @@ class Ventana(QMainWindow):
         tipos = {"transformacion": ("Transformación", "Aprende a cambiar contenido, como la ropa. Pix2pix propio, "
                                                       "sin modelos de terceros."),
                  "color": ("Tono y color", "Solo ajusta color, tono y luz. Más chico y rápido.")}
-        caja_tipo = QWidget()
-        ht = QHBoxLayout(caja_tipo)
-        ht.setContentsMargins(0, 0, 0, 0)
-        botones_tipo = {}
-        for clave, (titulo, desc) in tipos.items():
-            b = QPushButton()
-            b.setCheckable(True)
-            b.setMinimumSize(250, 92)
-            b.setStyleSheet("QPushButton{text-align:left;padding:0;min-height:124px}"
-                            "QPushButton:checked{border:2px solid #0B7A67;background:#E3F4F0}")
-            vb = QVBoxLayout(b)
-            vb.setContentsMargins(14, 10, 14, 10)
-            vb.setSpacing(2)
-            for texto, clase in ((titulo, "fuerte"), (desc, "lbl")):
-                l = etiqueta(texto, clase, ajustar=True)
-                l.setAttribute(Qt.WA_TransparentForMouseEvents)
-                vb.addWidget(l)
-            botones_tipo[clave] = b
-            ht.addWidget(b, 1)
+        def tarjetas(opciones, alto=124):
+            caja = QWidget()
+            hl = QHBoxLayout(caja)
+            hl.setContentsMargins(0, 0, 0, 0)
+            botones = {}
+            for clave, (titulo, desc) in opciones.items():
+                b = QPushButton()
+                b.setCheckable(True)
+                b.setMinimumSize(250, 92)
+                b.setStyleSheet(f"QPushButton{{text-align:left;padding:0;min-height:{alto}px}}"
+                                "QPushButton:checked{border:2px solid #0B7A67;background:#E3F4F0}")
+                vb = QVBoxLayout(b)
+                vb.setContentsMargins(14, 10, 14, 10)
+                vb.setSpacing(2)
+                for texto, clase in ((titulo, "fuerte"), (desc, "lbl")):
+                    l = etiqueta(texto, clase, ajustar=True)
+                    l.setAttribute(Qt.WA_TransparentForMouseEvents)
+                    vb.addWidget(l)
+                botones[clave] = b
+                hl.addWidget(b, 1)
+            return caja, botones
+
+        caja_tipo, botones_tipo = tarjetas(tipos)
         f.addRow("Tipo de modelo:", caja_tipo)
+        # punto de partida (solo transformación): de cero o desde el modelo existente autorizado (terceros.py)
+        caja_partida, botones_partida = tarjetas(
+            {"cero": ("Desde cero", "Tu receta anterior (pix2pix). Sin modelos de terceros."),
+             "existente": ("Modelo existente", "ResNet-34 ya entrenada (Apache-2.0). Mejor con pocos pares.")}, 96)
+        nota_partida = etiqueta("El existente ya sabe de telas, cuerpos y luz; solo afina con tus pares. "
+                                "Se baja una vez (87 MB, huella verificada).", "lbl", ajustar=True)
+        col_partida = QWidget()
+        vp = QVBoxLayout(col_partida)
+        vp.setContentsMargins(0, 0, 0, 0)
+        vp.addWidget(caja_partida)
+        vp.addWidget(nota_partida)
+        f.addRow("Punto de partida:", col_partida)
+        d.partida = en.get("partida", "cero")
+
+        def elegir_partida(k):
+            d.partida = k
+            for kk, bb_ in botones_partida.items():
+                bb_.setChecked(kk == k)
+            base.setEnabled(k != "existente" or d.tipo != "transformacion")
+            if k == "existente" and d.tipo == "transformacion":
+                base.setToolTip("Fijo con el modelo existente")
+        for k, b in botones_partida.items():
+            b.clicked.connect(lambda _=False, k=k: elegir_partida(k))
 
         lado, vueltas, lote, base = QComboBox(), QSpinBox(), QSpinBox(), QComboBox()
         for x in (512, 768, 1024):
@@ -323,6 +350,9 @@ class Ventana(QMainWindow):
             i = base.findData(int(valores.get("base", 0)))
             base.setCurrentIndex(i if i >= 0 else max(0, base.findData(SUGERIDO[tipo]["base"])))
             d.tipo = tipo
+            col_partida.setVisible(tipo == "transformacion")
+            f.labelForField(col_partida).setVisible(tipo == "transformacion")
+            elegir_partida(d.partida)
 
         for k, b in botones_tipo.items():
             b.clicked.connect(lambda _=False, k=k: poner(k, en if k == tipo_actual else SUGERIDO[k]))
@@ -341,9 +371,11 @@ class Ventana(QMainWindow):
         if d.exec() != QDialog.Accepted:
             return
         nuevo = {"tipo": d.tipo, "lado": lado.currentData(), "vueltas": vueltas.value(), "lote": lote.value(),
-                 "base": base.currentData(), "receta": 2}
+                 "base": base.currentData(), "receta": 2,
+                 "partida": d.partida if d.tipo == "transformacion" else "cero"}
         cambio_lado = nuevo["lado"] != int(en.get("lado", 768))
-        de_cero = cambio_lado or nuevo["tipo"] != tipo_actual or nuevo["base"] != int(en.get("base", 24))
+        de_cero = cambio_lado or nuevo["tipo"] != tipo_actual or nuevo["base"] != int(en.get("base", 24)) \
+            or nuevo["partida"] != en.get("partida", "cero")
         if de_cero:
             self._guardar_modelo_anterior()
         self.p.entreno = nuevo

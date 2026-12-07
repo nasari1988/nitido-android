@@ -202,10 +202,25 @@ def _entrenar(carpeta, aj, salida, ordenes, reanudar):
     dir_modelo.mkdir(exist_ok=True)
     gan = aj["tipo"] == "transformacion"
     amp = {"si": cuda and bool(aj["fp16"])}  # media precisión; se apaga sola si aparecen valores inválidos
-    net = M.crear(aj["tipo"], aj["base"]).to(disp)
-    if aj["lado"] % M.multiplo(aj["tipo"]):
-        raise RuntimeError(f"este modelo necesita un tamaño de trabajo múltiplo de {M.multiplo(aj['tipo'])}")
-    opt = torch.optim.Adam(net.parameters(), lr=aj["lr"], betas=(0.5, 0.999) if gan else (0.9, 0.999))
+    existente = aj["tipo"] == "transformacion" and aj.get("partida") == "existente"
+    arq = "resnet34" if existente else None
+    net = M.crear(aj["tipo"], 32 if existente else aj["base"], arq)
+    if aj["lado"] % M.multiplo(aj["tipo"], arq):
+        raise RuntimeError(f"este modelo necesita un tamaño de trabajo múltiplo de {M.multiplo(aj['tipo'], arq)}")
+    if existente and not (reanudar and (dir_modelo / "ultima.pt").exists()):
+        from . import terceros
+        n = net.cargar_existente(terceros.pesos(log))
+        log(f"punto de partida: modelo existente {terceros.NOMBRE} (commit {terceros.COMMIT[:7]}, Apache-2.0) · "
+            f"{n} capas copiadas al codificador · lo nuevo aprende a tu ritmo, lo existente 10 veces más despacio")
+    net = net.to(disp)
+    betas = (0.5, 0.999) if gan else (0.9, 0.999)
+    if existente:  # lo ya aprendido se mueve despacio para no olvidarlo con tan pocos pares
+        cod = {id(q) for m in net.codificador() for q in m.parameters()}
+        opt = torch.optim.Adam([{"params": [q for q in net.parameters() if id(q) in cod], "lr": aj["lr"] * 0.1},
+                                {"params": [q for q in net.parameters() if id(q) not in cod], "lr": aj["lr"]}],
+                               betas=betas)
+    else:
+        opt = torch.optim.Adam(net.parameters(), lr=aj["lr"], betas=betas)
     escala = torch.amp.GradScaler("cuda", enabled=amp["si"])
     juez = opt_j = escala_j = None
     if gan:

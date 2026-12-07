@@ -5,6 +5,7 @@ Entrada: 1×4×L×L = foto rellenada a cuadrado (RGB 0–1) + máscara (1 = foto
 Salida:  1×3×L×L = la CORRECCIÓN (cuánto sube o baja cada color). La app la agranda y la suma a la
 foto original a resolución completa, así nada pierde nitidez.
 """
+import numpy as np
 import torch
 import torch.nn.functional as F
 from torch import nn
@@ -197,9 +198,135 @@ class JuezPix2Pix(nn.Module):
         return self.red(torch.cat([antes_y_mascara, despues], 1))
 
 
+class _Arriba(nn.Module):
+    """Sube ×2 (convolución transpuesta), junta con el salto del codificador y mezcla."""
+
+    def __init__(self, ci, cs, co, dropout=0.0):
+        super().__init__()
+        capas = [nn.ConvTranspose2d(ci, co, 4, 2, 1, bias=False), nn.InstanceNorm2d(co, affine=True)]
+        if dropout:
+            capas.append(nn.Dropout(dropout))
+        self.sube = nn.Sequential(*capas, nn.ReLU(inplace=True))
+        self.mezcla = nn.Sequential(nn.Conv2d(co + cs, co, 3, 1, 1, bias=False), nn.InstanceNorm2d(co, affine=True),
+                                    nn.ReLU(inplace=True))
+
+    def forward(self, x, salto):
+        return self.mezcla(torch.cat([self.sube(x), salto], 1))
+
+
+class ResNetUNet(nn.Module):
+    """Parte de un modelo existente: el codificador es una ResNet-34 ya entrenada (timm resnet34.a1_in1k,
+    ver terceros.py); el decodificador es como el de tu pix2pix (convoluciones transpuestas, InstanceNorm,
+    dropout, «solo la diferencia» que empieza casi como copia). Sus BatchNorm quedan fijas (no aprenden
+    estadísticas con lote 1) y al convertir se funden con las convoluciones. Lado múltiplo de 32."""
+    MULTIPLO = 32
+    MEDIA = (0.485, 0.456, 0.406)
+    DESV = (0.229, 0.224, 0.225)
+
+    def __init__(self, base=32):
+        super().__init__()
+        from torchvision.models import resnet34
+        self.base = base
+        r = resnet34(weights=None)
+        # 4 canales: RGB + máscara; el canal de la máscara empieza en cero (no estorba a lo aprendido)
+        self.conv1 = nn.Conv2d(4, 64, 7, 2, 3, bias=False)
+        self.bn1, self.maxpool = r.bn1, r.maxpool
+        self.layer1, self.layer2, self.layer3, self.layer4 = r.layer1, r.layer2, r.layer3, r.layer4
+        # normalizar la foto como la espera la ResNet, con una convolución 1×1 fija (la NPU no ve recortes de
+        # canales); la máscara pasa igual
+        self.normalizar = nn.Conv2d(4, 4, 1)
+        with torch.no_grad():
+            self.normalizar.weight.zero_()
+            for c in range(3):
+                self.normalizar.weight[c, c] = 1.0 / self.DESV[c]
+                self.normalizar.bias[c] = -self.MEDIA[c] / self.DESV[c]
+            self.normalizar.weight[3, 3] = 1.0
+            self.normalizar.bias[3] = 0.0
+        for q in self.normalizar.parameters():
+            q.requires_grad_(False)
+        self.a4 = _Arriba(512, 256, 256, 0.5)
+        self.a3 = _Arriba(256, 128, 128, 0.5)
+        self.a2 = _Arriba(128, 64, 64)
+        self.a1 = _Arriba(64, 64, 64)
+        self.a0 = _Arriba(64, 4, base)
+        self.salida = nn.Conv2d(base, 3, 3, 1, 1)
+        for m in list(self.a4.modules()) + list(self.a3.modules()) + list(self.a2.modules()) + \
+                list(self.a1.modules()) + list(self.a0.modules()):
+            _iniciar_pesos(m)
+        with torch.no_grad():
+            nn.init.normal_(self.salida.weight, 0.0, 0.0002)
+            self.salida.bias.zero_()
+            self.conv1.weight.normal_(0, 0.02)
+
+    def codificador(self):
+        return [self.conv1, self.bn1, self.layer1, self.layer2, self.layer3, self.layer4]
+
+    def cargar_existente(self, pesos):
+        """Copia los pesos de la ResNet-34 existente al codificador. Devuelve cuántos tensores se copiaron."""
+        estado, n = self.state_dict(), 0
+        for k, v in pesos.items():
+            if k.startswith("fc.") or k.endswith("num_batches_tracked"):
+                continue
+            t = torch.from_numpy(np.array(v, copy=True))
+            if k == "conv1.weight":
+                estado[k][:, :3] = t
+                estado[k][:, 3:] = 0
+                n += 1
+            elif k in estado and estado[k].shape == t.shape:
+                estado[k].copy_(t.to(estado[k].dtype))
+                n += 1
+            else:
+                raise RuntimeError(f"el modelo existente no encaja: {k} {tuple(t.shape)}")
+        self.load_state_dict(estado)
+        return n
+
+    def train(self, modo=True):
+        super().train(modo)
+        for m in self.modules():  # BatchNorm del codificador: siempre con las estadísticas aprendidas
+            if isinstance(m, nn.BatchNorm2d):
+                m.eval()
+        return self
+
+    def forward(self, x):
+        e0 = torch.relu(self.bn1(self.conv1(self.normalizar(x))))  # /2, 64
+        e1 = self.layer1(self.maxpool(e0))  # /4, 64
+        e2 = self.layer2(e1)  # /8, 128
+        e3 = self.layer3(e2)  # /16, 256
+        e4 = self.layer4(e3)  # /32, 512
+        y = self.a4(e4, e3)
+        y = self.a3(y, e2)
+        y = self.a2(y, e1)
+        y = self.a1(y, e0)
+        y = self.a0(y, x)
+        return torch.tanh(self.salida(y))
+
+    def para_exportar(self):
+        """Copia con cada BatchNorm fundida en su convolución (la NPU no ve BatchNorm)."""
+        import copy
+
+        from torch.nn.utils.fusion import fuse_conv_bn_eval
+        m = copy.deepcopy(self).eval()
+
+        def fundir(mod):
+            for nombre, hijo in list(mod.named_children()):
+                fundir(hijo)
+            hijos = dict(mod.named_children())
+            pares = [("conv1", "bn1"), ("conv2", "bn2")]
+            for c, b in pares:
+                if c in hijos and b in hijos and isinstance(hijos[b], nn.BatchNorm2d):
+                    setattr(mod, c, fuse_conv_bn_eval(hijos[c], hijos[b]))
+                    setattr(mod, b, nn.Identity())
+            if "downsample" in hijos and isinstance(hijos["downsample"], nn.Sequential) \
+                    and len(hijos["downsample"]) == 2:
+                ds = hijos["downsample"]
+                mod.downsample = fuse_conv_bn_eval(ds[0], ds[1])
+        fundir(m)
+        return m
+
+
 TIPOS = {"color": MiEdicion, "transformacion": Pix2Pix}
 # modelos de transformación guardados antes del 6-dic-2026 (sin «arq»): la red propia de 5 niveles
-ARQUITECTURAS = {"pix2pix": Pix2Pix, "unet5": Transformacion, "mi_edicion": MiEdicion}
+ARQUITECTURAS = {"pix2pix": Pix2Pix, "unet5": Transformacion, "mi_edicion": MiEdicion, "resnet34": ResNetUNet}
 
 
 def crear(tipo="color", base=None, arq=None):
@@ -208,15 +335,15 @@ def crear(tipo="color", base=None, arq=None):
 
 
 def arq_de(modelo):
-    return {Pix2Pix: "pix2pix", Transformacion: "unet5", MiEdicion: "mi_edicion"}[type(modelo)]
+    return {Pix2Pix: "pix2pix", Transformacion: "unet5", MiEdicion: "mi_edicion", ResNetUNet: "resnet34"}[type(modelo)]
 
 
 def juez_para(modelo):
-    return JuezPix2Pix() if isinstance(modelo, Pix2Pix) else Juez()
+    return JuezPix2Pix() if isinstance(modelo, (Pix2Pix, ResNetUNet)) else Juez()
 
 
-def multiplo(tipo):
-    return getattr(TIPOS[tipo], "MULTIPLO", 8)
+def multiplo(tipo, arq=None):
+    return getattr(ARQUITECTURAS[arq] if arq else TIPOS[tipo], "MULTIPLO", 8)
 
 
 def aplicar_correccion(x, correccion, limite=None):
@@ -272,7 +399,7 @@ def parametros(m):
 
 
 def tipo_de(modelo):
-    return "transformacion" if isinstance(modelo, (Transformacion, Pix2Pix)) else "color"
+    return "transformacion" if isinstance(modelo, (Transformacion, Pix2Pix, ResNetUNet)) else "color"
 
 
 def guardar(ruta, modelo, extra=None):

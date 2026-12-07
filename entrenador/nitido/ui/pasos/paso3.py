@@ -194,7 +194,8 @@ class Paso3(QWidget):
         tipo = self.p.entreno.get("tipo", "color")
         # medidas de la autoprueba: «512» (tono y color) o «pix2pix:512» (transformación); las viejas
         # «transformacion:512» eran de la red anterior y ya no sirven
-        pref = "pix2pix:" if tipo == "transformacion" else ""
+        pref = ("resnet34:" if self.p.entreno.get("partida") == "existente" else "pix2pix:") \
+            if tipo == "transformacion" else ""
         med = {k[len(pref):]: v for k, v in med.items() if (k.startswith(pref) if pref else ":" not in k)}
         if not med:
             return None

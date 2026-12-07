@@ -322,6 +322,26 @@ def correr(avisar=lambda tipo, datos: None, con_sdk=True, vueltas=120):
                                          f"{ms:.0f} ms por foto · proceso aparte, sin red ni claves"
     pr.paso("Detector de personas (MediaPipe, recorte y silueta con cualquier fondo)", detector)
 
+    # 10 · modelo existente (ResNet-34 autorizada): bajar, verificar huella, leer aislado, copiar, fundir
+    def existente():
+        import torch
+
+        from . import modelo as M
+        from . import terceros
+        net = M.ResNetUNet(32)
+        n = net.cargar_existente(terceros.pesos(lambda t: log("  " + t)))
+        net.eval()
+        x = torch.rand(1, 4, 256, 256)
+        with torch.no_grad():
+            dif = float((net(x) - net.para_exportar()(x)).abs().max())
+            inicio = float(net(x).abs().max())
+        ok = n > 100 and dif < 1e-4 and inicio < 0.05
+        return ("ok" if ok else "falla"), f"{terceros.NOMBRE} · commit {terceros.COMMIT[:7]} · huella " \
+                                         f"{terceros.SHA256[:16]}… · {n} capas copiadas · {M.parametros(net) / 1e6:.1f} M " \
+                                         f"parámetros · al fundir para la NPU cambia {dif:.1e} · empieza casi como copia " \
+                                         f"({inicio:.3f})"
+    pr.paso("Modelo existente (ResNet-34 autorizada: huella, lectura aislada, fundido para la NPU)", existente)
+
     # 9 · cuánto aguanta la tarjeta al tamaño real
     def rendimiento():
         import torch
@@ -356,41 +376,45 @@ def correr(avisar=lambda tipo, datos: None, con_sdk=True, vueltas=120):
                     continue
             else:
                 res.append(f"{lado}: no cabe ni con lote 1")
-        # transformación: el pix2pix de tu proyecto anterior (64) + su juez, como en el entrenamiento real
+        # transformación: el pix2pix de tu proyecto anterior (64) y el que parte del modelo existente
+        # (ResNet-34, aquí con pesos al azar: solo se mide tiempo y memoria), cada uno con su juez
         del net, opt
-        g, j = M.Pix2Pix(64).cuda(), M.JuezPix2Pix().cuda()
-        og, oj = torch.optim.Adam(g.parameters()), torch.optim.Adam(j.parameters())
-        for lado in (512, 768):
-            for lote in (2, 1):
-                torch.cuda.empty_cache()
-                torch.cuda.reset_peak_memory_stats()
-                try:
-                    x = torch.rand(lote, 4, lado, lado, device="cuda")
-                    y = torch.rand(lote, 3, lado, lado, device="cuda")
-                    t0 = time.time()
-                    for _ in range(3):  # en FP32, como el entrenamiento real de transformación
-                        if True:
-                            pred = x[:, :3] + g(x).float()
-                            lg = (pred - y).abs().mean() + 0.01 * ((j(x, pred).float() - 1) ** 2).mean()
-                        og.zero_grad()
-                        lg.backward()
-                        og.step()
-                        if True:
-                            lj = ((j(x, y).float() - 1) ** 2).mean() + (j(x, pred.detach()).float() ** 2).mean()
-                        oj.zero_grad()
-                        lj.backward()
-                        oj.step()
-                    torch.cuda.synchronize()
-                    s = (time.time() - t0) / 3 / lote
-                    res.append(f"transformación {lado}: lote {lote} cabe "
-                               f"({torch.cuda.max_memory_allocated() / 1e9:.1f} GB, {s:.2f} s por ejemplo)")
-                    medidas[f"pix2pix:{lado}"] = {"lote": lote, "s_ejemplo": round(s, 3)}
-                    break
-                except torch.cuda.OutOfMemoryError:
-                    continue
-            else:
-                res.append(f"transformación {lado}: no cabe ni con lote 1")
-        del g, j, og, oj
+        for clave, nombre_m, hacer in (("pix2pix", "transformación", lambda: M.Pix2Pix(64)),
+                                       ("resnet34", "modelo existente", lambda: M.ResNetUNet(32))):
+            g, j = hacer().cuda().train(), M.JuezPix2Pix().cuda()
+            og, oj = torch.optim.Adam(g.parameters()), torch.optim.Adam(j.parameters())
+            for lado in (512, 768):
+                for lote in (2, 1):
+                    torch.cuda.empty_cache()
+                    torch.cuda.reset_peak_memory_stats()
+                    try:
+                        x = torch.rand(lote, 4, lado, lado, device="cuda")
+                        y = torch.rand(lote, 3, lado, lado, device="cuda")
+                        t0 = time.time()
+                        for _ in range(3):  # en FP32, como el entrenamiento real de transformación
+                            if True:
+                                pred = x[:, :3] + g(x).float()
+                                lg = (pred - y).abs().mean() + 0.01 * ((j(x, pred).float() - 1) ** 2).mean()
+                            og.zero_grad()
+                            lg.backward()
+                            og.step()
+                            if True:
+                                lj = ((j(x, y).float() - 1) ** 2).mean() + (j(x, pred.detach()).float() ** 2).mean()
+                            oj.zero_grad()
+                            lj.backward()
+                            oj.step()
+                        torch.cuda.synchronize()
+                        s = (time.time() - t0) / 3 / lote
+                        res.append(f"{nombre_m} {lado}: lote {lote} cabe "
+                                   f"({torch.cuda.max_memory_allocated() / 1e9:.1f} GB, {s:.2f} s por ejemplo)")
+                        medidas[f"{clave}:{lado}"] = {"lote": lote, "s_ejemplo": round(s, 3)}
+                        break
+                    except torch.cuda.OutOfMemoryError:
+                        continue
+                else:
+                    res.append(f"{nombre_m} {lado}: no cabe ni con lote 1")
+            del g, j, og, oj
+            instalar.soltar_memoria_tarjeta()
         instalar.soltar_memoria_tarjeta()
         cfg = rutas.leer_config()
         cfg["rendimiento"] = medidas  # para estimar cuánto tarda un entrenamiento antes de iniciarlo

@@ -20,7 +20,9 @@ from ..modelo import MARGEN_SILUETA
 NOMBRE = "mi_edicion"
 OPS_NPU = {"Conv", "Relu", "Resize", "Concat", "Add", "GlobalAveragePool", "Constant",
            # el pix2pix de tu proyecto anterior: también los hace la NPU (HTP v73)
-           "ConvTranspose", "InstanceNormalization", "LeakyRelu", "Tanh"}
+           "ConvTranspose", "InstanceNormalization", "LeakyRelu", "Tanh",
+           # partir de un modelo existente (ResNet-34): normalizar la foto, MaxPool y la suma de los bloques
+           "Sub", "Div", "Mul", "MaxPool"}
 LIMITE_MEDIA = 0.006   # diferencia media de la corrección (escala 0–1) entre ONNX y la simulación cuantizada
 LIMITE_P99 = 0.04      # el 99 % de los píxeles por debajo de esto
 N_CALIBRACION = 32
@@ -46,6 +48,24 @@ def _entradas(carpeta_proyecto, solo_reservados=False, n=N_CALIBRACION):
     return out, indice["lado"]
 
 
+def _quitar_identidades(m):
+    """Quita los nodos Identity (quedan donde se fundieron las BatchNorm): no hacen nada y la NPU no los quiere."""
+    g = m.graph
+    salidas = {o.name for o in g.output}
+    quitados = 0
+    for n in [n for n in g.node if n.op_type == "Identity"]:
+        ent, sal = n.input[0], n.output[0]
+        if sal in salidas:
+            continue
+        for otro in g.node:
+            for i, nombre in enumerate(otro.input):
+                if nombre == sal:
+                    otro.input[i] = ent
+        g.node.remove(n)
+        quitados += 1
+    return quitados
+
+
 def exportar(ruta_pt, destino, lado):
     import onnx
     import onnxruntime as ort
@@ -54,9 +74,12 @@ def exportar(ruta_pt, destino, lado):
     from .. import modelo as M
     net, datos = M.cargar(ruta_pt, "cpu")
     x = torch.rand(1, 4, lado, lado)
-    torch.onnx.export(net, x, str(destino), opset_version=17, input_names=["entrada"], output_names=["salida"],
+    red = net.para_exportar() if hasattr(net, "para_exportar") else net  # BatchNorm fundidas
+    torch.onnx.export(red, x, str(destino), opset_version=17, input_names=["entrada"], output_names=["salida"],
                       do_constant_folding=True, dynamo=False)
     m = onnx.load(str(destino))
+    if _quitar_identidades(m):
+        onnx.save(m, str(destino))
     onnx.checker.check_model(m)
     ops = {n.op_type for n in m.graph.node}
     raras = ops - OPS_NPU
