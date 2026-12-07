@@ -164,7 +164,7 @@ private fun PairsSetup(vm: PairsViewModel, onExit: () -> Unit) {
                     Text("${(vm.threshold * 100).roundToInt()} %", style = MaterialTheme.typography.titleLarge,
                         color = MaterialTheme.colorScheme.primary, fontWeight = FontWeight.Bold)
                 }
-                Slider(value = vm.threshold, onValueChange = { vm.setThreshold((it * 100).roundToInt() / 100f) }, valueRange = 0.30f..1f)
+                Slider(value = vm.threshold, onValueChange = { vm.changeThreshold((it * 100).roundToInt() / 100f) }, valueRange = 0.30f..1f)
                 Row {
                     Text("30 % · acepta mucho retoque", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.weight(1f))
                     Text("100 % · idénticas", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -178,7 +178,7 @@ private fun PairsSetup(vm: PairsViewModel, onExit: () -> Unit) {
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Text("Sugerir cuál es Antes (la más vieja)", modifier = Modifier.weight(1f))
-                Switch(checked = vm.suggestOlder, onCheckedChange = { vm.setSuggest(it) })
+                Switch(checked = vm.suggestOlder, onCheckedChange = { vm.changeSuggest(it) })
             }
             vm.error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
             Button(
@@ -196,9 +196,9 @@ private fun PairsSetup(vm: PairsViewModel, onExit: () -> Unit) {
         FolderPickerDialog(onDismiss = { pick = null }) { p ->
             pick = null
             when (what) {
-                "carpeta" -> vm.setFolder(p)
-                "antes" -> vm.setBefore(p)
-                else -> vm.setAfter(p)
+                "carpeta" -> vm.chooseFolder(p)
+                "antes" -> vm.chooseBefore(p)
+                else -> vm.chooseAfter(p)
             }
         }
     }

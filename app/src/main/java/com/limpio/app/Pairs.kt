@@ -109,7 +109,7 @@ class PairsViewModel(app: Application) : AndroidViewModel(app) {
 
     init { refreshSetup() }
 
-    fun setFolder(path: String) {
+    fun chooseFolder(path: String) {
         folder = path
         beforeDir = "$path/Antes"
         afterDir = "$path/Después"
@@ -117,10 +117,10 @@ class PairsViewModel(app: Application) : AndroidViewModel(app) {
         refreshSetup()
     }
 
-    fun setBefore(path: String) { beforeDir = path; savePrefs(); refreshSetup() }
-    fun setAfter(path: String) { afterDir = path; savePrefs(); refreshSetup() }
-    fun setThreshold(v: Float) { threshold = v.coerceIn(0.30f, 1f); savePrefs() }
-    fun setSuggest(v: Boolean) { suggestOlder = v; savePrefs() }
+    fun chooseBefore(path: String) { beforeDir = path; savePrefs(); refreshSetup() }
+    fun chooseAfter(path: String) { afterDir = path; savePrefs(); refreshSetup() }
+    fun changeThreshold(v: Float) { threshold = v.coerceIn(0.30f, 1f); savePrefs() }
+    fun changeSuggest(v: Boolean) { suggestOlder = v; savePrefs() }
 
     private fun savePrefs() {
         prefs.edit().putString("carpeta", folder).putString("antes", beforeDir).putString("despues", afterDir)
