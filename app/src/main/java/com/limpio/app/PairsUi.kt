@@ -108,7 +108,8 @@ fun PairsScreen(vm: PairsViewModel, onExit: () -> Unit) {
         when {
             comparing -> comparing = false
             vm.aloneOpen != null -> vm.aloneOpen = null
-            vm.phase == PairsPhase.SCANNING -> vm.cancel()
+            vm.phase == PairsPhase.SCANNING || vm.phase == PairsPhase.VERIFY_LOADING -> vm.cancel()
+            vm.phase == PairsPhase.VERIFY -> vm.verifyBack()
             vm.phase == PairsPhase.REVIEW -> vm.restartSetup()
             else -> onExit()
         }
@@ -116,7 +117,8 @@ fun PairsScreen(vm: PairsViewModel, onExit: () -> Unit) {
     Box(Modifier.fillMaxSize().statusBarsPadding()) {
         when (vm.phase) {
             PairsPhase.SETUP, PairsPhase.DONE -> PairsSetup(vm, onExit)
-            PairsPhase.SCANNING -> PairsScanning(vm)
+            PairsPhase.SCANNING, PairsPhase.VERIFY_LOADING -> PairsScanning(vm)
+            PairsPhase.VERIFY -> VerifyScreen(vm)
             PairsPhase.REVIEW -> {
                 val open = vm.aloneOpen
                 when {
@@ -187,6 +189,9 @@ private fun PairsSetup(vm: PairsViewModel, onExit: () -> Unit) {
             ) {
                 Icon(Icons.Filled.Search, null); Spacer(Modifier.width(8.dp)); Text("Buscar pares", fontWeight = FontWeight.Bold)
             }
+            if (vm.beforeCount() > 0) OutlinedButton(onClick = { vm.startVerify() }, modifier = Modifier.fillMaxWidth().height(48.dp)) {
+                Icon(Icons.Filled.Compare, null); Spacer(Modifier.width(8.dp)); Text("Verificar pares ya hechos")
+            }
             Text("No se borra nada: las imágenes solo se mueven. Lo que marques como \"no es par\" o \"sin par\" se recuerda.",
                 style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             Spacer(Modifier.height(24.dp))
@@ -225,7 +230,7 @@ private fun SetupRow(label: String, value: String, note: String, onClick: () -> 
 @Composable
 private fun PairsScanning(vm: PairsViewModel) {
     Column(Modifier.fillMaxSize().padding(32.dp), verticalArrangement = Arrangement.Center, horizontalAlignment = Alignment.CenterHorizontally) {
-        Text("Buscando pares", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
+        Text(if (vm.phase == PairsPhase.VERIFY_LOADING) "Revisando pares" else "Buscando pares", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
         Spacer(Modifier.height(16.dp))
         LinearProgressIndicator(progress = { vm.progress }, modifier = Modifier.fillMaxWidth().height(8.dp).clip(RoundedCornerShape(4.dp)))
         Spacer(Modifier.height(10.dp))
@@ -364,6 +369,15 @@ private fun PairsCompare(vm: PairsViewModel, onClose: () -> Unit) {
     val p = vm.current() ?: return
     val before = vm.pathOf(if (vm.beforeSide == 0) p.a else p.b)
     val after = vm.pathOf(if (vm.beforeSide == 0) p.b else p.a)
+    ComparePaths(before, after, onClose) {
+        OutlinedButton(onClick = { onClose(); vm.notPair() }, modifier = Modifier.weight(1f)) { Text("No es par") }
+        Button(onClick = { onClose(); vm.confirm() }, modifier = Modifier.weight(1f)) { Text("Confirmar", fontWeight = FontWeight.Bold) }
+    }
+}
+
+/** Comparar dos imágenes al mismo tamaño: deslizar, parpadeo o diferencias. */
+@Composable
+fun ComparePaths(before: String, after: String, onClose: () -> Unit, actions: @Composable androidx.compose.foundation.layout.RowScope.() -> Unit = {}) {
     var mode by remember { mutableStateOf(CompareMode.SLIDE) }
     var split by remember { mutableFloatStateOf(0.5f) }
     var showAfter by remember { mutableStateOf(false) }
@@ -435,10 +449,7 @@ private fun PairsCompare(vm: PairsViewModel, onClose: () -> Unit) {
             style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
             modifier = Modifier.padding(start = 16.dp, end = 16.dp, bottom = 8.dp)
         )
-        Row(Modifier.padding(horizontal = 16.dp, vertical = 8.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            OutlinedButton(onClick = { onClose(); vm.notPair() }, modifier = Modifier.weight(1f)) { Text("No es par") }
-            Button(onClick = { onClose(); vm.confirm() }, modifier = Modifier.weight(1f)) { Text("Confirmar", fontWeight = FontWeight.Bold) }
-        }
+        Row(Modifier.padding(horizontal = 16.dp, vertical = 8.dp), horizontalArrangement = Arrangement.spacedBy(8.dp), content = actions)
     }
 }
 

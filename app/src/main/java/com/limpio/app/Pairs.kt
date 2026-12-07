@@ -16,7 +16,24 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 
-enum class PairsPhase { SETUP, SCANNING, REVIEW, DONE }
+enum class PairsPhase { SETUP, SCANNING, REVIEW, DONE, VERIFY_LOADING, VERIFY }
+enum class VerifyFilter(val label: String) { ALL("Todos"), LOW("Parecido bajo"), MISSING("Sin pareja") }
+
+/** Junta Antes y Después por nombre sin extensión, en orden 0001, 0002… 10000. */
+object PairsJoin {
+    fun join(before: List<String>, after: List<String>): Triple<Map<String, String>, Map<String, String>, List<String>> {
+        fun key(p: String) = p.substringAfterLast('/').substringBeforeLast('.')
+        val bm = before.associateBy(::key)
+        val am = after.associateBy(::key)
+        return Triple(bm, am, (bm.keys + am.keys).sortedWith(compareBy({ it.length }, { it })))
+    }
+}
+
+/** Un par ya guardado: mismo nombre (sin extensión) en Antes y en Después. */
+data class VerifyRow(val key: String, val before: String?, val after: String?, val score: Float?) {
+    val missing get() = before == null || after == null
+    val low get() = !missing && (score ?: 0f) < PairsViewModel.LOW_SCORE
+}
 enum class PairsTab(val label: String) { REVIEW("Por revisar"), DOUBT("Dudosos"), ALONE("Sin par") }
 
 /** Un par por revisar (índices en [PairsViewModel.images]). */
@@ -350,4 +367,115 @@ class PairsViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun restartSetup() { phase = PairsPhase.SETUP; manual = null; refreshSetup() }
+
+    // ---------------------------------------------------------------- Verificar pares hechos
+    companion object { const val LOW_SCORE = 0.60f }
+
+    var verifyRows by mutableStateOf<List<VerifyRow>>(emptyList())
+        private set
+    var verifyFilter by mutableStateOf(VerifyFilter.ALL)
+    var verifySelection by mutableStateOf<Set<String>>(emptySet())
+    /** Par abierto lado a lado (clave), o null para la lista. */
+    var verifyOpen by mutableStateOf<String?>(null)
+
+    fun shownRows(): List<VerifyRow> = when (verifyFilter) {
+        VerifyFilter.ALL -> verifyRows
+        VerifyFilter.LOW -> verifyRows.filter { it.low }
+        VerifyFilter.MISSING -> verifyRows.filter { it.missing }
+    }
+
+    fun startVerify() {
+        val bd = beforeDir ?: return
+        val ad = afterDir ?: return
+        job?.cancel()
+        phase = PairsPhase.VERIFY_LOADING
+        progress = 0f
+        progressText = "Leyendo Antes y Después…"
+        job = viewModelScope.launch {
+            val b = withContext(Dispatchers.IO) { listImages(bd) }
+            val a = withContext(Dispatchers.IO) { listImages(ad) }
+            val (bm, am, keys) = PairsJoin.join(b, a)
+            val both = keys.filter { it in bm && it in am }
+            val paths = both.flatMap { listOf(bm.getValue(it), am.getValue(it)) }
+            val feats = withContext(Dispatchers.IO) {
+                PairFeatures.load(ctx, paths) { d, t ->
+                    viewModelScope.launch(Dispatchers.Main) {
+                        progress = d.toFloat() / t.coerceAtLeast(1)
+                        progressText = "Revisando imágenes: $d de $t"
+                    }
+                }
+            }
+            val score = HashMap<String, Float>()
+            both.forEachIndexed { i, k ->
+                val fa = feats[2 * i]; val fb = feats[2 * i + 1]
+                if (fa != null && fb != null) score[k] = PairMath.similarity(fa, fb)
+            }
+            verifyRows = keys.map { VerifyRow(it, bm[it], am[it], score[it]) }
+            verifySelection = emptySet()
+            verifyOpen = null
+            phase = PairsPhase.VERIFY
+        }
+    }
+
+    fun verifyBack() {
+        when {
+            verifyOpen != null -> verifyOpen = null
+            verifySelection.isNotEmpty() -> verifySelection = emptySet()
+            else -> restartSetup()
+        }
+    }
+
+    private fun replaceRow(key: String, row: VerifyRow?) {
+        verifyRows = if (row == null) verifyRows.filterNot { it.key == key } else verifyRows.map { if (it.key == key) row else it }
+    }
+
+    /** Antes ⇄ Después (cada archivo conserva su extensión). */
+    fun swapPair(key: String) {
+        val r = verifyRows.firstOrNull { it.key == key } ?: return
+        val b = r.before ?: return; val a = r.after ?: return
+        viewModelScope.launch {
+            val ok = withContext(Dispatchers.IO) {
+                val bd = File(b).parentFile!!; val ad = File(a).parentFile!!
+                val tmpB = File(bd, ".cambio_" + File(b).name)
+                val newB = File(bd, key + "." + File(a).extension)
+                val newA = File(ad, key + "." + File(b).extension)
+                moveFile(File(b), tmpB) && moveFile(File(a), newB).also { if (!it) moveFile(tmpB, File(b)) } &&
+                    moveFile(tmpB, newA)
+            }
+            if (ok) {
+                val bd = File(b).parentFile!!; val ad = File(a).parentFile!!
+                replaceRow(key, r.copy(before = File(bd, key + "." + File(a).extension).absolutePath, after = File(ad, key + "." + File(b).extension).absolutePath))
+            } else error = "No se pudo intercambiar"
+        }
+    }
+
+    /** Regresa las dos a la carpeta de imágenes para emparejarlas de nuevo. */
+    fun undoPair(key: String) {
+        val r = verifyRows.firstOrNull { it.key == key } ?: return
+        val src = folder ?: return
+        viewModelScope.launch {
+            withContext(Dispatchers.IO) {
+                listOfNotNull(r.before?.let { it to "antes" }, r.after?.let { it to "despues" }).forEach { (p, tag) ->
+                    var t = File(src, "par${key}_$tag.${File(p).extension}")
+                    var n = 2
+                    while (t.exists()) t = File(src, "par${key}_${tag}_${n++}.${File(p).extension}")
+                    moveFile(File(p), t)
+                }
+            }
+            replaceRow(key, null)
+            if (verifyOpen == key) verifyOpen = null
+        }
+    }
+
+    /** Borra para siempre las imágenes de los pares indicados. */
+    fun deletePairs(keys: Collection<String>) {
+        val rows = verifyRows.filter { it.key in keys }
+        viewModelScope.launch {
+            withContext(Dispatchers.IO) { rows.forEach { r -> listOfNotNull(r.before, r.after).forEach { File(it).delete() } } }
+            val gone = rows.map { it.key }.toSet()
+            verifyRows = verifyRows.filterNot { it.key in gone }
+            verifySelection = verifySelection - gone
+            if (verifyOpen in gone) verifyOpen = null
+        }
+    }
 }
