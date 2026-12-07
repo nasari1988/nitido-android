@@ -91,7 +91,7 @@ class SelfTestViewModel(app: Application) : AndroidViewModel(app) {
 
     private val ctx: Context get() = getApplication()
     private val sandbox = File(Protection.rootPath, "Download/ArchivosAutoprueba")
-    val total = 33
+    val total = 34
 
     fun run() {
         if (running) return
@@ -368,6 +368,49 @@ class SelfTestViewModel(app: Application) : AndroidViewModel(app) {
                 g.sumOf { it.count } == all.size && g.all { it.samples.size in 1..4 },
                 "${all.size} archivos en ${g.size} carpetas ($ms ms) · la mayor: ${g.first().name} (${g.first().count})",
                 "Las cuentas por carpeta no cuadran"
+            )
+        }
+
+        test("Emparejar imágenes Antes/Después") {
+            val dir = File(sandbox, "pares").apply { deleteRecursively(); mkdirs() }
+            // 4 escenas distintas; de cada una, el original y otra más chica y retocada.
+            val expected = HashSet<Long>()
+            val paths = ArrayList<String>()
+            for (k in 0 until 4) {
+                val rnd = java.util.Random(1000L + k * 7919L)
+                val bm = android.graphics.Bitmap.createBitmap(480, 640, android.graphics.Bitmap.Config.ARGB_8888)
+                val cv = android.graphics.Canvas(bm)
+                cv.drawColor(android.graphics.Color.rgb(rnd.nextInt(256), rnd.nextInt(256), rnd.nextInt(256)))
+                val paint = android.graphics.Paint()
+                repeat(9) {
+                    paint.color = android.graphics.Color.rgb(rnd.nextInt(256), rnd.nextInt(256), rnd.nextInt(256))
+                    val x = rnd.nextInt(400).toFloat(); val y = rnd.nextInt(560).toFloat()
+                    if (rnd.nextBoolean()) cv.drawCircle(x, y, 40f + rnd.nextInt(120), paint)
+                    else cv.drawRect(x, y, x + 60 + rnd.nextInt(200), y + 60 + rnd.nextInt(200), paint)
+                }
+                val small = android.graphics.Bitmap.createBitmap(240, 320, android.graphics.Bitmap.Config.ARGB_8888)
+                val sc = android.graphics.Canvas(small)
+                val cm = android.graphics.ColorMatrix(floatArrayOf(
+                    1.2f, 0f, 0f, 0f, 15f, 0f, 1.2f, 0f, 0f, 15f, 0f, 0f, 1.15f, 0f, 5f, 0f, 0f, 0f, 1f, 0f))
+                sc.drawBitmap(bm, null, android.graphics.Rect(0, 0, 240, 320),
+                    android.graphics.Paint(android.graphics.Paint.FILTER_BITMAP_FLAG).apply { colorFilter = android.graphics.ColorMatrixColorFilter(cm) })
+                val a = File(dir, "escena${k}_original.jpg"); val b = File(dir, "z_retocada_$k.jpg")
+                a.outputStream().use { bm.compress(android.graphics.Bitmap.CompressFormat.JPEG, 92, it) }
+                b.outputStream().use { small.compress(android.graphics.Bitmap.CompressFormat.JPEG, 85, it) }
+                bm.recycle(); small.recycle()
+                paths += a.absolutePath; paths += b.absolutePath
+                expected += PairMath.pairKey(paths.size - 2, paths.size - 1)
+            }
+            val t0 = System.currentTimeMillis()
+            val feats = PairFeatures.load(ctx, paths) { _, _ -> }
+            val m = PairMath.match(PairMath.neighbors(feats), 0.30f)
+            val ms = System.currentTimeMillis() - t0
+            val got = m.map { PairMath.pairKey(it.a, it.b) }.toSet()
+            dir.deleteRecursively()
+            check(
+                got == expected,
+                "Encontró los ${expected.size} pares (parecido ${m.minOfOrNull { (it.score * 100).toInt() }}–${m.maxOfOrNull { (it.score * 100).toInt() }} %) en $ms ms",
+                "Pares esperados ${expected.size}, encontrados ${got.size}, correctos ${(got intersect expected).size}"
             )
         }
 

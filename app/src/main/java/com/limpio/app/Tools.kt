@@ -23,6 +23,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Apps
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.ContentCopy
+import androidx.compose.material.icons.filled.Compare
 import androidx.compose.material.icons.filled.Computer
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.PieChart
@@ -55,6 +56,7 @@ private val TOOLS = listOf(
     Tool("test", "Autoprueba", "Revisa que todo funcione", Icons.Filled.Science, 0xFF00838F, true),
     Tool("dup", "Duplicados", "Idénticos y parecidos", Icons.Filled.ContentCopy, 0xFF1E6FD9, true),
     Tool("org", "Organizar", "Cada archivo a su carpeta", Icons.Filled.AutoAwesome, 0xFF7B3FBF, true),
+    Tool("pairs", "Emparejar imágenes", "Pares Antes / Después", Icons.Filled.Compare, 0xFFB0447A, true),
     Tool("large", "Archivos grandes", "Más de 100 MB", Icons.Filled.SdStorage, 0xFFC2610C, true),
     Tool("space", "Análisis de espacio", "Qué ocupa más", Icons.Filled.PieChart, 0xFFD6363B, true),
     Tool("apps", "Apps instaladas", "Tamaño y sin usar", Icons.Filled.Apps, 0xFF0B7A5F, true),
@@ -84,6 +86,7 @@ fun ToolsTab(
         "test" -> SelfTestScreen(selfTest, onExit = { onTool(null) })
         "dup" -> DupTab(dups, onExit = { onTool(null) })
         "org" -> OrganizerTab(organizer, onExit = { onTool(null) })
+        "pairs" -> PairsScreen(androidx.lifecycle.viewmodel.compose.viewModel<PairsViewModel>(), onExit = { onTool(null) })
         else -> ToolsHome { t ->
             when (t.id) {
                 "large" -> onLargeFiles()
