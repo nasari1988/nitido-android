@@ -276,6 +276,7 @@ class Paso3(QWidget):
         if not reanudar:
             self.grafica.poner([], int(aj["vueltas"]))
             self.vueltas.clear()
+            self.t_vuelta.setText(f"Vuelta 0 de {aj['vueltas']} · preparando…")
         self._log(("reanudando" if reanudar else "iniciando") + f" entrenamiento ({aj['lado']}×{aj['lado']}, "
                   f"{aj['vueltas']} vueltas)")
         self._poner_estado("entrenando")

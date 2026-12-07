@@ -276,7 +276,7 @@ def _entrenar(carpeta, aj, salida, ordenes, reanudar):
         fuera_n, total_n, lisos = [0.0] * len(margenes), 0.0, 0
         with torch.no_grad():
             for i in range(len(ds_vistos)):
-                t = ds_vistos[i][None]
+                t = ds_vistos[i][None].to(disp)
                 ref, liso = M.fondo(t[:, :3])
                 lisos += int(bool(liso.any()) or float(t[:, 7].min()) >= 0)
                 z = zona_cambio(t[:, :3], t[:, 3:6], aj["umbral_cambio"]) * t[:, 6:7]

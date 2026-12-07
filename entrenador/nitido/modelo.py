@@ -257,10 +257,13 @@ def limite_silueta(antes, persona=None, margen=MARGEN_SILUETA):
         tiene = persona.flatten(1).amin(1) >= 0
         cuerpo = torch.where(tiene[:, None, None, None], (persona > 0.5).float(), cuerpo)
         liso = liso | tiene
+    # agrandar y suavizar en dos pasadas (a lo ancho y a lo alto): mismo resultado que un cuadro de
+    # (2r+1)², pero cientos de veces más rápido con márgenes grandes
     r = max(1, round(margen * antes.shape[-1]))
-    cuerpo = F.max_pool2d(cuerpo, 2 * r + 1, 1, r)
+    cuerpo = F.max_pool2d(F.max_pool2d(cuerpo, (1, 2 * r + 1), 1, (0, r)), (2 * r + 1, 1), 1, (r, 0))
     s = max(1, r // 2)
-    cuerpo = F.avg_pool2d(cuerpo, 2 * s + 1, 1, s, count_include_pad=False)
+    cuerpo = F.avg_pool2d(cuerpo, (1, 2 * s + 1), 1, (0, s), count_include_pad=False)
+    cuerpo = F.avg_pool2d(cuerpo, (2 * s + 1, 1), 1, (s, 0), count_include_pad=False)
     return torch.where(liso[:, None, None, None], cuerpo, torch.ones_like(cuerpo))
 
 
