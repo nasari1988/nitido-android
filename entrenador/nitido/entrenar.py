@@ -22,7 +22,7 @@ from PIL import Image
 AJUSTES_TIPO = {"color": {},
                 "transformacion": {"lado": 512, "vueltas": 200, "lote": 1, "base": 64, "lr": 2e-4, "lr_juez": 2e-4,
                                    "peso_juez": 0.01, "calentamiento": 0.0, "peso_mse": 0.0, "peso_mse_juez": 0.0,
-                                   "silueta": 0.2, "limitar_silueta": True, "decaimiento": "lineal", "recorte": 5.0,
+                                   "silueta": 0.2, "limitar_silueta": True, "peso_rasgos": 0.1, "decaimiento": "lineal", "recorte": 5.0,
                                    # de tu proyecto anterior: las zonas que cambian pesan 5 veces más,
                                    # aumentos geométricos leves y copia promediada (EMA)
                                    "peso_cambio": 4.0, "umbral_cambio": 0.05, "aumentos_leves": True,
@@ -30,7 +30,7 @@ AJUSTES_TIPO = {"color": {},
                                    # FP32: en la GTX 1650 (sin núcleos tensor) FP16 casi no acelera y aquí
                                    # producía valores inválidos (nan)
                                    "fp16": False}}
-AJUSTES_BASE = {"limitar_silueta": False, "margen_silueta": 0.04, "peso_mse": 10.0, "peso_mse_juez": 2.0, "silueta": 0.0, "decaimiento": "coseno", "peso_cambio": 0.0, "umbral_cambio": 0.05, "aumentos_leves": False, "ema": 0.0,
+AJUSTES_BASE = {"peso_rasgos": 0.0, "limitar_silueta": False, "margen_silueta": 0.04, "peso_mse": 10.0, "peso_mse_juez": 2.0, "silueta": 0.0, "decaimiento": "coseno", "peso_cambio": 0.0, "umbral_cambio": 0.05, "aumentos_leves": False, "ema": 0.0,
                 "tipo": "color", "fp16": True, "lado": 768, "vueltas": 80, "lote": 4, "base": 24, "lr": 5e-4, "recorte": 0.5, "espejo": True, "giros": True,
                 "usar_cpu": False, "semilla": 7}
 
@@ -127,6 +127,33 @@ def zona_cambio(antes, despues, umbral, ensanche=15):
     dif = (despues.float() - antes.float()).abs().mean(1, keepdim=True)
     zona = (dif > umbral).float()
     return F.max_pool2d(zona, ensanche, stride=1, padding=ensanche // 2)
+
+
+def _veredictos(salida):
+    """Normaliza la salida del juez: lista de (veredicto, rasgos) por juez."""
+    return salida if isinstance(salida, list) else [(salida, [])]
+
+
+def perdida_juez_generador(juez, x, falsa, objetivo, aj):
+    """Engañar a los jueces (LSGAN) y, con dos jueces, que «vean» en tu foto lo mismo que en tu «después»
+    (pareo de rasgos de pix2pixHD: telas y franjas más nítidas sin volverse borrosas)."""
+    import torch
+    falsos = _veredictos(juez(x, falsa))
+    p = sum(((v.float() - 1) ** 2).mean() for v, _ in falsos) / len(falsos)
+    total = aj["peso_juez"] * p
+    if aj["peso_rasgos"] and falsos[0][1]:
+        with torch.no_grad():
+            reales = _veredictos(juez(x, objetivo))
+        fm = sum(sum((rf.float() - rr.float()).abs().mean() for rf, rr in zip(f, r)) / len(f)
+                 for (_, f), (_, r) in zip(falsos, reales)) / len(falsos)
+        total = total + aj["peso_rasgos"] * fm
+    return total
+
+
+def perdida_juez(juez, x, objetivo, falsa):
+    reales, falsos = _veredictos(juez(x, objetivo)), _veredictos(juez(x, falsa))
+    return sum(0.5 * (((r.float() - 1) ** 2).mean() + (f.float() ** 2).mean())
+               for (r, _), (f, _) in zip(reales, falsos)) / len(reales)
 
 
 def perdida_silueta(pred, objetivo, antes, m):
@@ -233,6 +260,9 @@ def _entrenar(carpeta, aj, salida, ordenes, reanudar):
         vueltas_sin_juez = max(3, int(aj["vueltas"] * aj["calentamiento"]), math.ceil(150 / pasos_vuelta))
         log(f"modelo de transformación: {M.parametros(net) / 1e6:.1f} M parámetros · juez desde la vuelta "
             f"{vueltas_sin_juez + 1}" + ("" if vueltas_sin_juez < aj["vueltas"] else " (no llega: pocas vueltas)"))
+        if isinstance(juez, M.JuezDoble):
+            log("dos jueces, como pix2pixHD: uno ve el detalle (tamaño completo) y otro la prenda entera (mitad), "
+                f"y pareo de rasgos ×{aj['peso_rasgos']}: telas y franjas más nítidas")
     vuelta0, mejor, historial, lote = 0, float("-inf"), [], aj["lote"]
     ultima = dir_modelo / "ultima.pt"
     if reanudar and ultima.exists():
@@ -242,8 +272,11 @@ def _entrenar(carpeta, aj, salida, ordenes, reanudar):
             raise RuntimeError("el entrenamiento guardado es de otro tipo de modelo; usa «Iniciar» para empezar de cero")
         net.load_state_dict(datos["estado"])
         if gan and "juez" in datos:
-            juez.load_state_dict(datos["juez"])
-            opt_j.load_state_dict(datos["opt_juez"])
+            try:
+                juez.load_state_dict(datos["juez"])
+                opt_j.load_state_dict(datos["opt_juez"])
+            except (RuntimeError, ValueError, KeyError):
+                log("el juez guardado es de la versión anterior (uno solo): sigo con los dos jueces nuevos")
         opt.load_state_dict(datos["opt"])
         if "escala" in datos and amp["si"] and datos["escala"]:
             escala.load_state_dict(datos["escala"])
@@ -251,7 +284,7 @@ def _entrenar(carpeta, aj, salida, ordenes, reanudar):
         lote = datos.get("lote", lote)
         if not all(torch.isfinite(q).all() for q in net.parameters()):
             log("la vuelta guardada tiene valores inválidos (nan): empiezo de cero en precisión completa")
-            net.load_state_dict(M.crear(aj["tipo"], aj["base"]).state_dict())
+            net.load_state_dict(M.crear(aj["tipo"], net.base, M.arq_de(net)).to(disp).state_dict())
             opt.state.clear()
             vuelta0, mejor, historial = 0, float("-inf"), []
             if gan:
@@ -446,7 +479,7 @@ def _entrenar(carpeta, aj, salida, ordenes, reanudar):
                     if con_juez:
                         # en el relleno, la foto falsa lleva lo mismo que la real: el juez solo juzga la foto
                         falsa = pred * m + objetivo * (1 - m)
-                        perdida = perdida + aj["peso_juez"] * ((juez(x, falsa).float() - 1) ** 2).mean()
+                        perdida = perdida + perdida_juez_generador(juez, x, falsa, objetivo, aj)
                 if forzar_nan:
                     forzar_nan -= 1
                     perdida = perdida * float("nan")
@@ -474,9 +507,7 @@ def _entrenar(carpeta, aj, salida, ordenes, reanudar):
                 actualizar_ema()
                 if con_juez:  # el juez aprende después del generador (si no, se cruzan los cálculos)
                     with torch.autocast("cuda", dtype=torch.float16, enabled=amp["si"]):
-                        real = juez(x, objetivo).float()
-                        falso = juez(x, falsa.detach()).float()
-                        perdida_j = 0.5 * (((real - 1) ** 2).mean() + (falso ** 2).mean())
+                        perdida_j = perdida_juez(juez, x, objetivo, falsa.detach())
                     opt_j.zero_grad(set_to_none=True)
                     escala_j.scale(perdida_j).backward()
                     escala_j.step(opt_j)
@@ -513,7 +544,7 @@ def _entrenar(carpeta, aj, salida, ordenes, reanudar):
                     juez.load_state_dict(datos["juez"])
                     opt_j.load_state_dict(datos["opt_juez"])
             else:  # no hay vuelta buena guardada: empieza otra vez desde cero
-                net.load_state_dict(M.crear(aj["tipo"], aj["base"]).state_dict())
+                net.load_state_dict(M.crear(aj["tipo"], net.base, M.arq_de(net)).to(disp).state_dict())
                 opt.state.clear()
             continue
 

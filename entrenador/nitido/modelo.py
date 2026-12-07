@@ -194,8 +194,33 @@ class JuezPix2Pix(nn.Module):
             nn.Conv2d(c * 8, 1, 4, 1, 1))
         self.apply(_iniciar_pesos)
 
+    def forward(self, antes_y_mascara, despues, rasgos=False):
+        y = torch.cat([antes_y_mascara, despues], 1)
+        if not rasgos:
+            return self.red(y)
+        vistos = []
+        for capa in self.red:
+            y = capa(y)
+            if isinstance(capa, nn.LeakyReLU):
+                vistos.append(y)
+        return y, vistos
+
+
+class JuezDoble(nn.Module):
+    """Dos jueces como en pix2pixHD: uno ve la foto a tamaño completo (detalle: telas, franjas) y otro a la
+    mitad (la prenda entera). Devuelve, por juez, su veredicto y lo que «vio» en cada capa (para el pareo de
+    rasgos: el modelo debe hacer que el juez vea en su foto lo mismo que en tu «después»). Solo en la PC."""
+
+    def __init__(self, base=64):
+        super().__init__()
+        self.completo, self.mitad = JuezPix2Pix(base), JuezPix2Pix(base)
+
     def forward(self, antes_y_mascara, despues):
-        return self.red(torch.cat([antes_y_mascara, despues], 1))
+        salida = [self.completo(antes_y_mascara, despues, True)]
+        a2 = F.avg_pool2d(antes_y_mascara, 3, 2, 1, count_include_pad=False)
+        d2 = F.avg_pool2d(despues, 3, 2, 1, count_include_pad=False)
+        salida.append(self.mitad(a2, d2, True))
+        return salida
 
 
 class _Arriba(nn.Module):
@@ -339,7 +364,7 @@ def arq_de(modelo):
 
 
 def juez_para(modelo):
-    return JuezPix2Pix() if isinstance(modelo, (Pix2Pix, ResNetUNet)) else Juez()
+    return JuezDoble() if isinstance(modelo, (Pix2Pix, ResNetUNet)) else Juez()
 
 
 def multiplo(tipo, arq=None):

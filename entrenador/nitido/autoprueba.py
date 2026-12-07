@@ -381,7 +381,9 @@ def correr(avisar=lambda tipo, datos: None, con_sdk=True, vueltas=120):
         del net, opt
         for clave, nombre_m, hacer in (("pix2pix", "transformación", lambda: M.Pix2Pix(64)),
                                        ("resnet34", "modelo existente", lambda: M.ResNetUNet(32))):
-            g, j = hacer().cuda().train(), M.JuezPix2Pix().cuda()
+            from . import entrenar as E
+            aj_t = {"peso_juez": 0.01, "peso_rasgos": 0.1}
+            g, j = hacer().cuda().train(), M.JuezDoble().cuda()
             og, oj = torch.optim.Adam(g.parameters()), torch.optim.Adam(j.parameters())
             for lado in (512, 768):
                 for lote in (2, 1):
@@ -394,12 +396,12 @@ def correr(avisar=lambda tipo, datos: None, con_sdk=True, vueltas=120):
                         for _ in range(3):  # en FP32, como el entrenamiento real de transformación
                             if True:
                                 pred = x[:, :3] + g(x).float()
-                                lg = (pred - y).abs().mean() + 0.01 * ((j(x, pred).float() - 1) ** 2).mean()
+                                lg = (pred - y).abs().mean() + E.perdida_juez_generador(j, x, pred, y, aj_t)
                             og.zero_grad()
                             lg.backward()
                             og.step()
                             if True:
-                                lj = ((j(x, y).float() - 1) ** 2).mean() + (j(x, pred.detach()).float() ** 2).mean()
+                                lj = E.perdida_juez(j, x, y, pred.detach())
                             oj.zero_grad()
                             lj.backward()
                             oj.step()
