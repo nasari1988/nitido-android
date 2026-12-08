@@ -66,7 +66,8 @@ def _quitar_identidades(m):
     return quitados
 
 
-def exportar(ruta_pt, destino, lado):
+def exportar(ruta_pt, destino, lado, parte=None):
+    """Exporta el modelo (o, en el plan «forma y luego color», una de sus dos partes: "forma" o "color")."""
     import onnx
     import onnxruntime as ort
     import torch
@@ -74,6 +75,9 @@ def exportar(ruta_pt, destino, lado):
     from .. import modelo as M
     net, datos = M.cargar(ruta_pt, "cpu")
     x = torch.rand(1, 4, lado, lado)
+    todo = net
+    if parte:
+        net = getattr(todo, parte).eval()
     red = net.para_exportar() if hasattr(net, "para_exportar") else net  # BatchNorm fundidas
     torch.onnx.export(red, x, str(destino), opset_version=17, input_names=["entrada"], output_names=["salida"],
                       do_constant_folding=True, dynamo=False)
@@ -92,11 +96,36 @@ def exportar(ruta_pt, destino, lado):
     if dif > 1e-3:
         raise Paro(f"el ONNX no da lo mismo que el modelo de PyTorch (diferencia {dif:.4f})")
     return {"ops": sorted(ops), "dif_pytorch": dif, "vuelta": datos.get("vuelta"), "parecido": datos.get("parecido"),
-            "parametros": M.parametros(net), "figura": bool(getattr(net, "figura", False)),
-            "limite_silueta": bool(getattr(net, "limite_silueta", False)),
-            "margen_silueta": float(getattr(net, "margen_silueta", MARGEN_SILUETA)),
-            "persona": bool(getattr(net, "persona", False)),
-            "deformacion": ([float(q) for q in net.limites] if isinstance(net, M.Deformacion) else None)}
+            "parametros": M.parametros(net), "figura": bool(getattr(todo, "figura", False)),
+            "limite_silueta": bool(getattr(todo, "limite_silueta", False)),
+            "margen_silueta": float(getattr(todo, "margen_silueta", MARGEN_SILUETA)),
+            "persona": bool(getattr(todo, "persona", False)),
+            "deformacion": ([float(q) for q in net.limites] if isinstance(net, M.Deformacion) else None),
+            "cascada": isinstance(todo, M.Cascada), "parte": parte}
+
+
+def es_cascada(ruta_pt):
+    import torch
+    return str(torch.load(ruta_pt, map_location="cpu", weights_only=True).get("arq", "")).startswith("cascada_")
+
+
+def entradas_color(ruta_pt, entradas):
+    """Lo que ve la red de color: la foto ya estirada por la parte de forma (+ la máscara)."""
+    import torch
+
+    from .. import modelo as M
+    net, _ = M.cargar(ruta_pt, "cpu")
+    net.eval()
+    out = []
+    with torch.no_grad():
+        for x in entradas:
+            t = torch.from_numpy(x)
+            flujo, _ = net.forma.separar(net.forma(t).float())
+            if getattr(net, "limite_silueta", False):
+                flujo = flujo * M.limite_silueta(t[:, :3], None, getattr(net, "margen_silueta", MARGEN_SILUETA))
+            est = M.deformar(t[:, :3], flujo).clamp(0, 1)
+            out.append(torch.cat([est, t[:, 3:4]], 1).numpy().astype(np.float32))
+    return out
 
 
 def simular_cuantizado(onnx_path, sim_path, calib):
@@ -155,24 +184,24 @@ def comparar(onnx_path, sim_path, muestras, carpeta_imgs, limites=None):
     return res
 
 
-def _htp_config(carpeta, opt):
-    cfg = carpeta / f"htp_config_{NOMBRE}.json"
+def _htp_config(carpeta, opt, nombre=NOMBRE):
+    cfg = carpeta / f"htp_config_{nombre}.json"
     cfg.write_text(json.dumps({
-        "graphs": [{"graph_names": [NOMBRE], "O": opt, "vtcm_mb": 0}],
+        "graphs": [{"graph_names": [nombre], "O": opt, "vtcm_mb": 0}],
         "devices": [{"dsp_arch": sdk.DSP_ARCH, "cores": [{"core_id": 0, "perf_profile": "burst",
                                                           "rpc_control_latency": 100}]}]}, indent=1))
-    ext = carpeta / f"htp_ext_{NOMBRE}.json"
+    ext = carpeta / f"htp_ext_{nombre}.json"
     lib = sdk.raiz() / "lib" / "x86_64-linux-clang"
     ext.write_text(json.dumps({"backend_extensions": {"shared_library_path": str(lib / "libQnnHtpNetRunExtensions.so"),
                                                       "config_file_path": str(cfg)}}))
     return ext
 
 
-def compilar(onnx_path, lista, trabajo, avisar):
+def compilar(onnx_path, lista, trabajo, avisar, nombre=NOMBRE):
     r = sdk.raiz()
     binarios, lib, env = r / "bin" / "x86_64-linux-clang", r / "lib" / "x86_64-linux-clang", sdk.entorno()
     py = str(sdk.PY_SDK)
-    f_dlc, q_dlc = trabajo / f"{NOMBRE}_f.dlc", trabajo / f"{NOMBRE}.dlc"
+    f_dlc, q_dlc = trabajo / f"{nombre}_f.dlc", trabajo / f"{nombre}.dlc"
     sdk._correr([py, binarios / "qairt-converter", "--input_network", onnx_path, "--output_path", f_dlc], avisar,
                 env=env, cwd=trabajo)
     sdk._correr([py, binarios / "qairt-quantizer", "--input_dlc", f_dlc, "--input_list", lista, "--output_dlc", q_dlc,
@@ -183,18 +212,18 @@ def compilar(onnx_path, lista, trabajo, avisar):
     for opt in (3, 2):
         try:
             sdk._correr([binarios / "qnn-context-binary-generator", "--backend", lib / "libQnnHtp.so",
-                         "--model", lib / "libQnnModelDlc.so", "--dlc_path", q_dlc, "--binary_file", NOMBRE,
-                         "--output_dir", salida, "--config_file", _htp_config(trabajo, opt)], avisar, env=env,
+                         "--model", lib / "libQnnModelDlc.so", "--dlc_path", q_dlc, "--binary_file", nombre,
+                         "--output_dir", salida, "--config_file", _htp_config(trabajo, opt, nombre)], avisar, env=env,
                         cwd=trabajo)
             break
         except RuntimeError:
             if opt == 2:
                 raise
             avisar("reintento la compilación con optimización 2")
-    ctx_json = trabajo / f"ctx_{NOMBRE}.json"
-    sdk._correr([binarios / "qnn-context-binary-utility", "--context_binary", salida / f"{NOMBRE}.bin",
+    ctx_json = trabajo / f"ctx_{nombre}.json"
+    sdk._correr([binarios / "qnn-context-binary-utility", "--context_binary", salida / f"{nombre}.bin",
                  "--json_file", ctx_json], avisar, env=env, cwd=trabajo)
-    return salida / f"{NOMBRE}.bin", ctx_json
+    return salida / f"{nombre}.bin", ctx_json
 
 
 def convertir(carpeta_proyecto, avisar, paso=lambda clave, estado, texto="": None, sin_sdk_ok=False):
@@ -209,35 +238,44 @@ def convertir(carpeta_proyecto, avisar, paso=lambda clave, estado, texto="": Non
     trabajo.mkdir(parents=True)
     t0 = time.time()
 
-    paso("exportar", "trabajo")
     calib, lado = _entradas(carpeta)
-    onnx_path = trabajo / f"{NOMBRE}.onnx"
-    exp = exportar(pt, onnx_path, lado)
-    paso("exportar", "ok", f"opset 17 · entrada fija 1×4×{lado}×{lado} · {exp['parametros']:,} parámetros".replace(",", " "))
-
-    paso("cuantizar", "trabajo")
-    cdir = trabajo / "calibracion"
-    cdir.mkdir()
-    lineas = []
-    for i, x in enumerate(calib):
-        f = cdir / f"{i:02d}.raw"
-        x.astype(np.float32).tofile(f)
-        lineas.append(f"entrada:={f}")
-    lista = cdir / "lista.txt"
-    lista.write_text("\n".join(lineas) + "\n")
-    sim = trabajo / f"{NOMBRE}_simulado.onnx"
-    simular_cuantizado(onnx_path, sim, calib)
-    paso("cuantizar", "ok", f"{len(calib)} fotos tuyas · activaciones 16 bits, pesos 8 por canal")
-
-    paso("comparar", "trabajo")
     muestras, _ = _entradas(carpeta, solo_reservados=True, n=4)
-    comp = comparar(onnx_path, sim, muestras, carpeta / "npu" / "comparacion", exp.get("deformacion"))
-    texto = f"diferencia media {comp['media']:.4f} (límite {LIMITE_MEDIA}) · 99 % bajo {comp['p99']:.4f} " \
-            f"(límite {LIMITE_P99})"
-    if not comp["ok"]:
-        paso("comparar", "error", texto)
-        raise Paro("la versión cuantizada se aleja demasiado del original: " + texto)
-    paso("comparar", "ok", texto)
+    # plan «forma y luego color»: dos modelos para la NPU (la app mueve la foto entre los dos)
+    partes = [("forma", f"{NOMBRE}_forma"), ("color", f"{NOMBRE}_color")] if es_cascada(pt) else [(None, NOMBRE)]
+    hechos = []
+    for parte, nombre in partes:
+        tag = f" ({parte})" if parte else ""
+        c_parte, m_parte = (calib, muestras) if parte != "color" else (entradas_color(pt, calib), entradas_color(pt, muestras))
+        paso("exportar", "trabajo")
+        onnx_path = trabajo / f"{nombre}.onnx"
+        exp = exportar(pt, onnx_path, lado, parte)
+        paso("exportar", "ok", f"opset 17 · entrada fija 1×4×{lado}×{lado} · {exp['parametros']:,} parámetros{tag}"
+             .replace(",", " "))
+
+        paso("cuantizar", "trabajo")
+        cdir = trabajo / f"calibracion_{nombre}"
+        cdir.mkdir()
+        lineas = []
+        for i, x in enumerate(c_parte):
+            f = cdir / f"{i:02d}.raw"
+            x.astype(np.float32).tofile(f)
+            lineas.append(f"entrada:={f}")
+        lista = cdir / "lista.txt"
+        lista.write_text("\n".join(lineas) + "\n")
+        sim = trabajo / f"{nombre}_simulado.onnx"
+        simular_cuantizado(onnx_path, sim, c_parte)
+        paso("cuantizar", "ok", f"{len(c_parte)} fotos tuyas · activaciones 16 bits, pesos 8 por canal{tag}")
+
+        paso("comparar", "trabajo")
+        comp = comparar(onnx_path, sim, m_parte, carpeta / "npu" / ("comparacion" + (f"_{parte}" if parte else "")),
+                        exp.get("deformacion"))
+        texto = f"diferencia media {comp['media']:.4f} (límite {LIMITE_MEDIA}) · 99 % bajo {comp['p99']:.4f} " \
+                f"(límite {LIMITE_P99}){tag}"
+        if not comp["ok"]:
+            paso("comparar", "error", texto)
+            raise Paro("la versión cuantizada se aleja demasiado del original: " + texto)
+        paso("comparar", "ok", texto)
+        hechos.append({"parte": parte, "nombre": nombre, "onnx": onnx_path, "lista": lista, "exp": exp, "comp": comp})
 
     if not sdk.estado()["listo"]:
         if sin_sdk_ok:
@@ -245,15 +283,29 @@ def convertir(carpeta_proyecto, avisar, paso=lambda clave, estado, texto="": Non
             paso("empaquetar", "omitido", "")
             return None
         raise Paro("falta instalar el SDK de Qualcomm (botón «Instalar SDK»)")
-    paso("compilar", "trabajo")
-    binario, ctx_json = compilar(onnx_path, lista, trabajo, avisar)
-    paso("compilar", "ok", f"QAIRT {sdk.VERSION} · {sdk.DSP_ARCH} · SoC {sdk.SOC_ID} · {binario.stat().st_size / 1e6:.1f} MB")
+    for h in hechos:
+        paso("compilar", "trabajo")
+        h["binario"], h["ctx_json"] = compilar(h["onnx"], h["lista"], trabajo, avisar, h["nombre"])
+        paso("compilar", "ok", f"QAIRT {sdk.VERSION} · {sdk.DSP_ARCH} · SoC {sdk.SOC_ID} · "
+                               f"{h['binario'].stat().st_size / 1e6:.1f} MB" + (f" ({h['parte']})" if h["parte"] else ""))
 
     paso("empaquetar", "trabajo")
     destino = carpeta / "npu" / NOMBRE
     shutil.rmtree(destino, ignore_errors=True)
     destino.mkdir(parents=True)
-    shutil.copy2(binario, destino / f"{NOMBRE}.bin")
+    archivos = []
+    for h in hechos:
+        archivos += _empaquetar(h, hechos, destino, carpeta, lado)
+    faltan = [f.name for f in archivos if not f.exists()]
+    if faltan:
+        raise Paro("faltan archivos: " + ", ".join(faltan))
+    paso("empaquetar", "ok", f"{len(archivos)} archivos en {destino} · {time.time() - t0:.0f} s")
+    return destino
+
+
+def _empaquetar(h, hechos, destino, carpeta, lado):
+    nombre, exp, comp, binario, ctx_json = h["nombre"], h["exp"], h["comp"], h["binario"], h["ctx_json"]
+    shutil.copy2(binario, destino / f"{nombre}.bin")
     macs = exp["parametros"] * lado * lado / 16  # estimación gruesa, solo para la nota de abajo
     info = {"version": time.strftime("%Y%m%d-%H%M%S"), "entrenador": VERSION_APP, "proyecto": carpeta.name,
             "vuelta": exp["vuelta"], "parecido": exp["parecido"], "lado": lado,
@@ -279,14 +331,14 @@ def convertir(carpeta_proyecto, avisar, paso=lambda clave, estado, texto="": Non
                                "grande y se suma el color; ver nitido/aplicar.py _zona_editada()"}
                        if exp.get("deformacion") else {"tipo": "correccion", "canales": 3}),
             "sdk": sdk.VERSION, "dsp_arch": sdk.DSP_ARCH, "soc_id": sdk.SOC_ID, "comparacion": comp,
-            "nota_npu": "modelo chico: medir en el teléfono si conviene CPU o NPU" if macs < 5e8 else ""}
-    epctx.crear(ctx_json, destino / f"{NOMBRE}_ctx.onnx", f"{NOMBRE}.bin", sdk.VERSION, extra=info)
-    archivos = [destino / f"{NOMBRE}.bin", destino / f"{NOMBRE}_ctx.onnx", destino / f"{NOMBRE}_ctx.onnx.json"]
-    faltan = [f.name for f in archivos if not f.exists()]
-    if faltan:
-        raise Paro("faltan archivos: " + ", ".join(faltan))
-    paso("empaquetar", "ok", f"{len(archivos)} archivos en {destino} · {time.time() - t0:.0f} s")
-    return destino
+            "nota_npu": "modelo chico: medir en el teléfono si conviene CPU o NPU" if macs < 5e8 else "",
+            "cascada": ({"orden": [x["nombre"] for x in hechos], "esta_parte": h["parte"],
+                         "como": "1) correr la parte «forma» y mover la foto grande con su movimiento (como 🌀, sin "
+                                "color); 2) reducir la foto ya movida igual que la entrada y correr la parte «color» "
+                                "con ella + la máscara; 3) donde la corrección cambia algo, reemplazar en vez de sumar. "
+                                "Ver nitido/aplicar.py _zona_editada()"} if exp.get("cascada") else None)}
+    epctx.crear(ctx_json, destino / f"{nombre}_ctx.onnx", f"{nombre}.bin", sdk.VERSION, extra=info)
+    return [destino / f"{nombre}.bin", destino / f"{nombre}_ctx.onnx", destino / f"{nombre}_ctx.onnx.json"]
 
 
 def imagen_png(ruta):

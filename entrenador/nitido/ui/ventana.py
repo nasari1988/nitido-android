@@ -262,7 +262,9 @@ class Ventana(QMainWindow):
 
     def _ajustes_avanzados(self):
         en = self.p.entreno
-        tipo_actual = en.get("tipo", "color")
+        tipo_guardado = en.get("tipo", "color")
+        # «forma y luego color» se muestra como la tarjeta 🌀 con el plan elegido
+        tipo_actual = "deformacion" if tipo_guardado == "forma_color" else tipo_guardado
         d = QDialog(self)
         d.setWindowTitle("Ajustes avanzados del entrenamiento")
         d.setMinimumWidth(900)
@@ -339,13 +341,20 @@ class Ventana(QMainWindow):
         for w in (lado, vueltas, lote, base):
             w.setMinimumHeight(36)
         etapas = QComboBox()
-        etapas.addItem("Sí: primero la forma, luego las sombras", True)
-        etapas.addItem("No: forma y sombras desde el principio", False)
+        etapas.addItem("Forma y luego color (recomendado)", "forma_color")
+        etapas.addItem("Por etapas: forma y luego sombras", "etapas")
+        etapas.addItem("Todo junto: forma y sombras desde el principio", "junto")
         etapas.setMinimumHeight(36)
-        etapas.setCurrentIndex(0 if en.get("etapas", True) else 1)
-        f.addRow("Por etapas:", etapas)
-        nota_etapas = etiqueta("Como tu plan «⭐ Silueta por etapas»: 60 % de las vueltas solo forma, después forma y "
-                               "sombras. Se detiene solo si deja de mejorar.", "lbl", ajustar=True)
+        etapas.setCurrentIndex(0 if tipo_guardado == "forma_color" else (1 if en.get("etapas", True) else 2))
+        f.addRow("Plan:", etapas)
+        nota_etapas = etiqueta("Primero 🌀 estira o mueve tu foto real; luego otra red pinta color y tela sobre la "
+                               "foto ya estirada. Se detiene solo si deja de mejorar.", "lbl", ajustar=True)
+        textos_plan = {"forma_color": nota_etapas.text(),
+                       "etapas": "Como tu plan «⭐ Silueta por etapas»: 60 % de las vueltas solo forma, después forma "
+                                 "y sombras (color hasta ±10 %).",
+                       "junto": "Forma y sombras desde la 1.ª vuelta (color hasta ±10 %)."}
+        etapas.currentIndexChanged.connect(lambda _: nota_etapas.setText(textos_plan[etapas.currentData()]))
+        nota_etapas.setText(textos_plan[etapas.currentData()])
         f.addRow("", nota_etapas)
         f.addRow("Tamaño de trabajo:", lado)
         f.addRow("Vueltas:", vueltas)
@@ -358,7 +367,8 @@ class Ventana(QMainWindow):
                                    (64, "Como tu proyecto anterior (recomendado)"))}
         SUGERIDO = {"color": {"lado": 768, "vueltas": 80, "lote": 4, "base": 24},
                     "transformacion": {"lado": 512, "vueltas": 90, "lote": 1, "base": 64},
-                    "deformacion": {"lado": 512, "vueltas": 150, "lote": 1, "base": 64}}
+                    "deformacion": {"lado": 512, "vueltas": 150, "lote": 1, "base": 64},
+                    "forma_color": {"lado": 512, "vueltas": 150, "lote": 1, "base": 64}}
 
         def poner(tipo, valores):
             for k, b in botones_tipo.items():
@@ -371,6 +381,8 @@ class Ventana(QMainWindow):
                 base.addItem(t, v)
             i = base.findData(int(valores.get("base", 0)))
             base.setCurrentIndex(i if i >= 0 else max(0, base.findData(SUGERIDO[tipo]["base"])))
+            if tipo == "deformacion" and tipo != tipo_actual:
+                etapas.setCurrentIndex(0)  # lo recomendado: forma y luego color
             d.tipo = tipo
             for w_, visible in ((col_partida, tipo != "color"), (nota_partida, tipo != "color"),
                                 (etapas, tipo == "deformacion"), (nota_etapas, tipo == "deformacion")):
@@ -395,11 +407,13 @@ class Ventana(QMainWindow):
         f.addRow(bb)
         if d.exec() != QDialog.Accepted:
             return
-        nuevo = {"tipo": d.tipo, "lado": lado.currentData(), "vueltas": vueltas.value(), "lote": lote.value(),
+        plan = etapas.currentData()
+        tipo_final = "forma_color" if (d.tipo == "deformacion" and plan == "forma_color") else d.tipo
+        nuevo = {"tipo": tipo_final, "lado": lado.currentData(), "vueltas": vueltas.value(), "lote": lote.value(),
                  "base": base.currentData() if base.currentData() != -1 else int(en.get("base", 64)), "receta": 2,
-                 "partida": d.partida if d.tipo != "color" else "cero", "etapas": bool(etapas.currentData())}
+                 "partida": d.partida if d.tipo != "color" else "cero", "etapas": plan != "junto"}
         cambio_lado = nuevo["lado"] != int(en.get("lado", 768))
-        de_cero = cambio_lado or nuevo["tipo"] != tipo_actual or nuevo["base"] != int(en.get("base", 24)) \
+        de_cero = cambio_lado or nuevo["tipo"] != tipo_guardado or nuevo["base"] != int(en.get("base", 24)) \
             or nuevo["partida"] != en.get("partida", "cero")
         if de_cero:
             self._guardar_modelo_anterior()

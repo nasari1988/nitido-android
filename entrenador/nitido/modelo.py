@@ -400,9 +400,51 @@ class Deformacion(nn.Module):
         return self.red.para_exportar() if hasattr(self.red, "para_exportar") else self.red
 
 
+class Cascada(nn.Module):
+    """Plan «forma y luego color» (como tus planes por fases): primero 🌀 estira o mueve la foto real (sin color),
+    después otra red pinta color y tela sobre la foto ya estirada. Se entrenan por fases: en la 1.ª solo la
+    forma; en la 2.ª la forma queda fija y aprende el color. Para el teléfono son dos modelos: la app aplica el
+    movimiento entre los dos."""
+
+    def __init__(self, base=32, red="resnet34", max_desp=0.10):
+        super().__init__()
+        self.forma = Deformacion(base, red, max_desp, 0.0)
+        self.color = ResNetUNet(base) if red == "resnet34" else Pix2Pix(base)
+        self.base, self.MULTIPLO = self.forma.base, self.forma.MULTIPLO
+        self.register_buffer("fase", torch.tensor(1))
+
+    def forward(self, x):
+        return self.forma(x)  # (para exportar se usan las dos partes por separado)
+
+    def codificador(self):
+        return list(self.forma.codificador()) + (list(self.color.codificador()) if hasattr(self.color, "codificador")
+                                                 else [])
+
+    def cargar_existente(self, pesos):
+        n = self.forma.cargar_existente(pesos)
+        if hasattr(self.color, "cargar_existente"):
+            self.color.cargar_existente(pesos)
+        return n
+
+    def poner_fase(self, fase):
+        self.fase.fill_(int(fase))
+        for q in self.forma.parameters():
+            q.requires_grad_(fase == 1)
+        for q in self.color.parameters():
+            q.requires_grad_(fase == 2)
+
+
 def predecir(net, x, limite=None):
     """La foto que propone el modelo (sin recortar a 0–1) y, si es 🌀, (flujo, color).
     `limite` (n×1×h×w, 0–1): dónde puede cambiar (la silueta)."""
+    if isinstance(net, Cascada):
+        estirada, (flujo, _) = predecir(net.forma, x, limite)
+        if int(net.fase) == 1:
+            return estirada, (flujo, torch.zeros_like(estirada))
+        x2 = torch.cat([estirada.clamp(0, 1), x[:, 3:4].float()], 1)
+        c = net.color(x2).float()
+        c = c if limite is None else c * limite
+        return estirada + c, (flujo, torch.zeros_like(estirada))
     salida = net(x).float()
     if isinstance(net, Deformacion):
         flujo, color = net.separar(salida)
@@ -413,11 +455,13 @@ def predecir(net, x, limite=None):
     return x[:, :3].float() + corr, None
 
 
-TIPOS = {"color": MiEdicion, "transformacion": Pix2Pix, "deformacion": Deformacion}
+TIPOS = {"color": MiEdicion, "transformacion": Pix2Pix, "deformacion": Deformacion, "forma_color": Cascada}
 # modelos de transformación guardados antes del 6-dic-2026 (sin «arq»): la red propia de 5 niveles
 ARQUITECTURAS = {"pix2pix": Pix2Pix, "unet5": Transformacion, "mi_edicion": MiEdicion, "resnet34": ResNetUNet,
                  "deform_resnet34": lambda base=32: Deformacion(base, "resnet34"),
-                 "deform_pix2pix": lambda base=64: Deformacion(base, "pix2pix")}
+                 "deform_pix2pix": lambda base=64: Deformacion(base, "pix2pix"),
+                 "cascada_resnet34": lambda base=32: Cascada(base, "resnet34"),
+                 "cascada_pix2pix": lambda base=64: Cascada(base, "pix2pix")}
 
 
 def crear(tipo="color", base=None, arq=None):
@@ -426,17 +470,19 @@ def crear(tipo="color", base=None, arq=None):
 
 
 def arq_de(modelo):
+    if isinstance(modelo, Cascada):
+        return "cascada_resnet34" if isinstance(modelo.color, ResNetUNet) else "cascada_pix2pix"
     if isinstance(modelo, Deformacion):
         return "deform_resnet34" if isinstance(modelo.red, ResNetUNet) else "deform_pix2pix"
     return {Pix2Pix: "pix2pix", Transformacion: "unet5", MiEdicion: "mi_edicion", ResNetUNet: "resnet34"}[type(modelo)]
 
 
 def juez_para(modelo):
-    return JuezDoble() if isinstance(modelo, (Pix2Pix, ResNetUNet, Deformacion)) else Juez()
+    return JuezDoble() if isinstance(modelo, (Pix2Pix, ResNetUNet, Deformacion, Cascada)) else Juez()
 
 
 def multiplo(tipo, arq=None):
-    if (arq or "").startswith("deform_"):
+    if (arq or "").startswith(("deform_", "cascada_")):
         return ResNetUNet.MULTIPLO if arq.endswith("resnet34") else Pix2Pix.MULTIPLO
     return getattr(ARQUITECTURAS[arq] if arq else TIPOS[tipo], "MULTIPLO", 8)
 
@@ -512,6 +558,8 @@ def parametros(m):
 
 
 def tipo_de(modelo):
+    if isinstance(modelo, Cascada):
+        return "forma_color"
     if isinstance(modelo, Deformacion):
         return "deformacion"
     return "transformacion" if isinstance(modelo, (Transformacion, Pix2Pix, ResNetUNet)) else "color"

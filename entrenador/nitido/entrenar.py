@@ -38,7 +38,9 @@ AJUSTES_TIPO["deformacion"] = dict(
     # (mueve hasta 10 %, color hasta 10 %); se pasa a la 2.ª a 60 % de las vueltas o antes si deja de mejorar
     peso_juez=0.01, suavidad=0.5, peso_color=0.05, interior=0.6, banda=0.06, etapas=True, etapa1=0.6,
     max_desp=0.10, max_color=0.10)
-AJUSTES_BASE = {"suavidad": 0.0, "peso_color": 0.0, "interior": 0.0, "banda": 0.06, "etapas": False,
+# plan «forma y luego color»: 1.ª fase la 🌀 sin color; 2.ª una red de color sobre la foto ya estirada
+AJUSTES_TIPO["forma_color"] = dict(AJUSTES_TIPO["deformacion"], max_color=0.0, peso_juez_fase2=0.05)
+AJUSTES_BASE = {"peso_juez_fase2": 0.05, "suavidad": 0.0, "peso_color": 0.0, "interior": 0.0, "banda": 0.06, "etapas": False,
                 "etapa1": 0.6, "max_desp": 0.10, "max_color": 0.10, "paciencia": 25, "peso_rasgos": 0.0, "limitar_silueta": False, "margen_silueta": 0.04, "peso_mse": 10.0, "peso_mse_juez": 2.0, "silueta": 0.0, "decaimiento": "coseno", "peso_cambio": 0.0, "umbral_cambio": 0.05, "aumentos_leves": False, "ema": 0.0,
                 "tipo": "color", "fp16": True, "lado": 768, "vueltas": 80, "lote": 4, "base": 24, "lr": 5e-4, "recorte": 0.5, "espejo": True, "giros": True,
                 "usar_cpu": False, "semilla": 7}
@@ -208,7 +210,7 @@ def proceso(carpeta_proyecto, ajustes, salida, ordenes, reanudar=False):
         tipo = ajustes.get("tipo", "color")
         aj = dict(AJUSTES_BASE, **AJUSTES_TIPO.get(tipo, {}))
         aj.update(ajustes)
-        if tipo in ("transformacion", "deformacion"):
+        if tipo in ("transformacion", "deformacion", "forma_color"):
             aj["giros"] = False
         _entrenar(Path(carpeta_proyecto), aj, salida, ordenes, reanudar)
     except Exception as e:  # noqa: BLE001
@@ -251,15 +253,18 @@ def _entrenar(carpeta, aj, salida, ordenes, reanudar):
 
     dir_modelo = carpeta / "modelo"
     dir_modelo.mkdir(exist_ok=True)
-    gan = aj["tipo"] in ("transformacion", "deformacion")
+    gan = aj["tipo"] in ("transformacion", "deformacion", "forma_color")
     amp = {"si": cuda and bool(aj["fp16"])}  # media precisión; se apaga sola si aparecen valores inválidos
     existente = gan and aj.get("partida") == "existente"
     if aj["tipo"] == "deformacion":
         arq = "deform_resnet34" if existente else "deform_pix2pix"
+    elif aj["tipo"] == "forma_color":
+        arq = "cascada_resnet34" if existente else "cascada_pix2pix"
     else:
         arq = "resnet34" if existente else None
     net = M.crear(aj["tipo"], 32 if existente else aj["base"], arq)
     deforma = isinstance(net, M.Deformacion)
+    cascada = isinstance(net, M.Cascada)
     if deforma:
         net.poner_limites(aj["max_desp"], aj["max_color"])
     if aj["lado"] % M.multiplo(aj["tipo"], arq):
@@ -464,15 +469,30 @@ def _entrenar(carpeta, aj, salida, ordenes, reanudar):
     t_inicio = time.time()
     v = vuelta0
     # 🌀 por etapas: primero solo la forma, luego forma y sombras (como tu plan «⭐ Silueta por etapas»)
-    corte[0] = int(aj["vueltas"] * aj["etapa1"]) if (deforma and aj["etapas"]) else 0
-    if deforma and aj["etapas"] and reanudar and (dir_modelo / "ultima.pt").exists():
+    por_etapas = (deforma and aj["etapas"]) or cascada
+    corte[0] = int(aj["vueltas"] * aj["etapa1"]) if por_etapas else 0
+    if por_etapas and reanudar and (dir_modelo / "ultima.pt").exists():
         corte[0] = int(torch.load(dir_modelo / "ultima.pt", map_location="cpu", weights_only=True).get("corte", corte[0]))
+    if cascada:
+        log(f"plan «forma y luego color»: hasta la vuelta {corte[0]} 🌀 solo estira o mueve tu foto real; después "
+            "una segunda red pinta color y tela sobre la foto ya estirada (la forma queda fija)")
     if deforma:
         log("🌀 deformación: mueve los píxeles reales (hasta ±{:.0f} % de media foto) y suma color (hasta ±{:.0f} %)"
             .format(aj["max_desp"] * 100, aj["max_color"] * 100)
             + (f" · por etapas: hasta la vuelta {corte[0]} solo la forma" if corte[0] else ""))
     sin_mejora = 0
     while v < aj["vueltas"]:
+        if cascada:
+            fase = 1 if v < corte[0] else 2
+            if int(net.fase) != fase:
+                net.poner_fase(fase)
+                if ema_net is not None:
+                    ema_net.fase.fill_(fase)
+            elif v == vuelta0:
+                net.poner_fase(fase)
+            aj["peso_juez"] = AJUSTES_TIPO["forma_color"]["peso_juez"] if fase == 1 else aj["peso_juez_fase2"]
+            if v == corte[0] and v > vuelta0:
+                log("2.ª fase: la forma queda fija; ahora la red de color pinta color y tela sobre la foto estirada")
         if deforma:
             etapa1 = v < corte[0]
             lims = (min(0.08, aj["max_desp"]), 0.0) if etapa1 else (aj["max_desp"], aj["max_color"])
@@ -657,7 +677,7 @@ def _entrenar(carpeta, aj, salida, ordenes, reanudar):
         v += 1
         # parada automática, como la «paciencia» de tu proyecto anterior
         if aj["paciencia"] and sin_mejora >= aj["paciencia"]:
-            if deforma and v < corte[0]:
+            if (deforma or cascada) and v < corte[0]:
                 corte[0] = v
                 sin_mejora = 0
                 log(f"la forma ya no mejora desde hace {aj['paciencia']} vueltas: paso a la 2.ª etapa")

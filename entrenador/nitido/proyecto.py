@@ -29,8 +29,8 @@ class Proyecto:
     carpeta_despues: str = ""
     carpeta_prueba: str = ""
     aumentos: dict = field(default_factory=lambda: {"espejo": True, "giros": True})
-    # proyectos nuevos: lo recomendado de tu proyecto anterior (🌀 por etapas) partiendo del modelo existente
-    entreno: dict = field(default_factory=lambda: {"tipo": "deformacion", "lado": 512, "vueltas": 150, "lote": 1,
+    # proyectos nuevos: plan «forma y luego color» (🌀 primero, luego color) partiendo del modelo existente
+    entreno: dict = field(default_factory=lambda: {"tipo": "forma_color", "lado": 512, "vueltas": 150, "lote": 1,
                                                    "base": 64, "receta": 2, "partida": "existente", "etapas": True})
     parejas: dict = field(default_factory=dict)  # «antes» → «después» elegido a mano
     similitud_min: int = 85  # para emparejar por contenido cuando los nombres no coinciden

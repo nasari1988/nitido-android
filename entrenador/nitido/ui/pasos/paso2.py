@@ -104,7 +104,7 @@ class Paso2(QWidget):
             cb.blockSignals(True)
             cb.setChecked(bool(p.aumentos.get(k, True)))
             cb.blockSignals(False)
-        transf = p.entreno.get("tipo", "color") in ("transformacion", "deformacion")
+        transf = p.entreno.get("tipo", "color") in ("transformacion", "deformacion", "forma_color")
         self.c_giros.setEnabled(not transf)
         if transf:
             self.c_giros.blockSignals(True)

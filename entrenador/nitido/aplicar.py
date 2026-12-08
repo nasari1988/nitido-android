@@ -22,14 +22,14 @@ def detector():
 
 
 def _salida_modelo(net, rgb, lado, dispositivo, pers=None):
-    """Corre el modelo en la zona: devuelve (salida 1×C×L×L, límite 1×1×L×L o None, colocación)."""
+    """Corre el modelo en la zona: devuelve (salida, límite o None, colocación).
+    En el plan «forma y luego color», `salida` es (flujo, corrección de color)."""
     import torch
 
     from . import modelo as M
     x, (ar, iz, h, w) = entrada_modelo(rgb, lado)
     with torch.no_grad():
         t = torch.from_numpy(x)[None].to(dispositivo)
-        salida = net(t).float()
         lim = None
         if getattr(net, "limite_silueta", False):
             p = torch.full((1, 1, lado, lado), -1.0, device=t.device)  # −1: «no sé», usar fondo liso
@@ -38,6 +38,15 @@ def _salida_modelo(net, rgb, lado, dispositivo, pers=None):
                 chica = cv2.resize(pers.astype(np.float32), (w, h), interpolation=cv2.INTER_LINEAR)
                 p[0, 0, ar:ar + h, iz:iz + w] = torch.from_numpy(chica).to(t.device)
             lim = M.limite_silueta(t[:, :3].float(), p, getattr(net, "margen_silueta", M.MARGEN_SILUETA))
+        if isinstance(net, M.Cascada):
+            flujo, _ = net.forma.separar(net.forma(t).float())
+            if lim is not None:
+                flujo = flujo * lim
+            estirada = M.deformar(t[:, :3].float(), flujo).clamp(0, 1)
+            c = net.color(torch.cat([estirada, t[:, 3:4].float()], 1)).float()
+            salida = (flujo, c if lim is None else c * lim)
+        else:
+            salida = net(t).float()
     return salida, lim, (ar, iz, h, w)
 
 
@@ -52,34 +61,46 @@ def correccion(net, rgb, lado, dispositivo, pers=None):
     return _recorte(salida if lim is None else salida * lim, col)
 
 
+def _mover(base, flujo, col, lado):
+    """Aplica el movimiento (calculado chico) a la foto grande: la piel y la tela quedan nítidas."""
+    zh, zw = base.shape[:2]
+    _, _, h, w = col
+    escala = lado / 2 * zw / w  # 1.0 de flujo = media imagen del modelo → píxeles de la zona
+    dx = cv2.resize(flujo[..., 0], (zw, zh), interpolation=cv2.INTER_LINEAR) * escala
+    dy = cv2.resize(flujo[..., 1], (zw, zh), interpolation=cv2.INTER_LINEAR) * escala
+    gx, gy = np.meshgrid(np.arange(zw, dtype=np.float32), np.arange(zh, dtype=np.float32))
+    return cv2.remap(base, gx + dx, gy + dy, cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+
+
+def _reemplazar(base, c, col):
+    """Donde la corrección cambia algo se REEMPLAZA (sin la textura vieja debajo); donde no, se suma."""
+    zh, zw = base.shape[:2]
+    _, _, h, w = col
+    c_grande = cv2.resize(c, (zw, zh), interpolation=cv2.INTER_LINEAR)
+    suave = cv2.resize(cv2.resize(base, (w, h), interpolation=cv2.INTER_AREA), (zw, zh), interpolation=cv2.INTER_LINEAR)
+    peso = np.clip((np.abs(c_grande).max(2, keepdims=True) - 0.04) / 0.08, 0, 1)
+    return base + c_grande - peso * (base - suave)
+
+
 def _zona_editada(net, zona, lado, dispositivo, pers):
     """La zona ya editada, a su resolución completa (float 0–1)."""
     from . import modelo as M
     salida, lim, col = _salida_modelo(net, zona, lado, dispositivo, pers)
     zh, zw = zona.shape[:2]
     base = zona.astype(np.float32) / 255
+    if isinstance(net, M.Cascada):  # primero estirar la foto grande, luego pintar el color encima
+        flujo, c = salida
+        return _reemplazar(_mover(base, _recorte(flujo, col), col, lado), _recorte(c, col), col)
     if isinstance(net, M.Deformacion):
-        # 🌀 el movimiento se calcula chico y se aplica a la foto grande: la piel y la tela quedan nítidas
         flujo, color = net.separar(salida)
         if lim is not None:
             flujo, color = flujo * lim, color * lim
-        flujo, color = _recorte(flujo, col), _recorte(color, col)
-        _, _, h, w = col
-        escala = lado / 2 * zw / w  # 1.0 de flujo = media imagen del modelo → píxeles de la zona
-        dx = cv2.resize(flujo[..., 0], (zw, zh), interpolation=cv2.INTER_LINEAR) * escala
-        dy = cv2.resize(flujo[..., 1], (zw, zh), interpolation=cv2.INTER_LINEAR) * escala
-        gx, gy = np.meshgrid(np.arange(zw, dtype=np.float32), np.arange(zh, dtype=np.float32))
-        movida = cv2.remap(base, gx + dx, gy + dy, cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
-        return movida + cv2.resize(color, (zw, zh), interpolation=cv2.INTER_LINEAR)
+        movida = _mover(base, _recorte(flujo, col), col, lado)
+        return movida + cv2.resize(_recorte(color, col), (zw, zh), interpolation=cv2.INTER_LINEAR)
     c = _recorte(salida if lim is None else salida * lim, col)
-    c_grande = cv2.resize(c, (zw, zh), interpolation=cv2.INTER_LINEAR)
     if isinstance(net, M.MiEdicion):
-        return base + c_grande  # tono y color: sumar conserva todo el detalle
-    # transformación: donde el modelo cambia algo se REEMPLAZA (sin la textura vieja debajo), no se suma
-    _, _, h, w = col
-    suave = cv2.resize(cv2.resize(base, (w, h), interpolation=cv2.INTER_AREA), (zw, zh), interpolation=cv2.INTER_LINEAR)
-    peso = np.clip((np.abs(c_grande).max(2, keepdims=True) - 0.04) / 0.08, 0, 1)
-    return base + c_grande - peso * (base - suave)
+        return base + cv2.resize(c, (zw, zh), interpolation=cv2.INTER_LINEAR)  # tono y color: sumar
+    return _reemplazar(base, c, col)  # transformación
 
 
 def _difuminado(h, w, ancho):
