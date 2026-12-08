@@ -151,7 +151,7 @@ class Pix2Pix(nn.Module):
     debe ser múltiplo de 256 (512, 768, 1024)."""
     MULTIPLO = 256
 
-    def __init__(self, base=64):
+    def __init__(self, base=64, salidas=3):
         super().__init__()
         g = base
         self.base = g
@@ -166,7 +166,7 @@ class Pix2Pix(nn.Module):
         self.u5 = _Sube(g * 16, g * 4)
         self.u6 = _Sube(g * 8, g * 2)
         self.u7 = _Sube(g * 4, g)
-        self.u8 = nn.ConvTranspose2d(g * 2, 3, 4, 2, 1)
+        self.u8 = nn.ConvTranspose2d(g * 2, salidas, 4, 2, 1)
         self.apply(_iniciar_pesos)
         with torch.no_grad():  # iniciar_residual_identidad: al empezar, casi una copia exacta de la foto
             self.u8.weight.mul_(0.01)
@@ -248,7 +248,7 @@ class ResNetUNet(nn.Module):
     MEDIA = (0.485, 0.456, 0.406)
     DESV = (0.229, 0.224, 0.225)
 
-    def __init__(self, base=32):
+    def __init__(self, base=32, salidas=3):
         super().__init__()
         from torchvision.models import resnet34
         self.base = base
@@ -274,7 +274,7 @@ class ResNetUNet(nn.Module):
         self.a2 = _Arriba(128, 64, 64)
         self.a1 = _Arriba(64, 64, 64)
         self.a0 = _Arriba(64, 4, base)
-        self.salida = nn.Conv2d(base, 3, 3, 1, 1)
+        self.salida = nn.Conv2d(base, salidas, 3, 1, 1)
         for m in list(self.a4.modules()) + list(self.a3.modules()) + list(self.a2.modules()) + \
                 list(self.a1.modules()) + list(self.a0.modules()):
             _iniciar_pesos(m)
@@ -349,9 +349,75 @@ class ResNetUNet(nn.Module):
         return m
 
 
-TIPOS = {"color": MiEdicion, "transformacion": Pix2Pix}
+# ── 🌀 Deformación (de tu proyecto anterior: GeneradorDeformacion, deformar, malla_base) ──
+def malla_base(n, h, w, device, dtype=torch.float32):
+    """Coordenadas normalizadas [-1, 1] (x, y), n × h × w × 2."""
+    ys = torch.linspace(-1.0 + 1.0 / h, 1.0 - 1.0 / h, h, device=device, dtype=dtype)
+    xs = torch.linspace(-1.0 + 1.0 / w, 1.0 - 1.0 / w, w, device=device, dtype=dtype)
+    gy, gx = torch.meshgrid(ys, xs, indexing="ij")
+    return torch.stack((gx, gy), dim=-1).unsqueeze(0).expand(n, h, w, 2)
+
+
+def deformar(img, flujo):
+    """Mueve los píxeles de img según flujo (n × 2 × h × w; 1.0 = media imagen). Cada píxel de salida toma el
+    color de (posición + flujo); fuera de la imagen se repite la orilla."""
+    n, _c, h, w = img.shape
+    malla = malla_base(n, h, w, img.device, img.dtype) + flujo.permute(0, 2, 3, 1).to(img.dtype)
+    return F.grid_sample(img, malla, mode="bilinear", padding_mode="border", align_corners=False)
+
+
+class Deformacion(nn.Module):
+    """🌀 Como tu «⭐ Recomendado: silueta natural»: la red da 5 canales, 2 de movimiento (hasta ±max_desp de
+    media imagen) y 3 de color (hasta ±max_color). La foto se forma moviendo los píxeles reales y sumando un
+    poco de color, así la piel y la tela conservan su nitidez. La NPU solo calcula los 5 canales; mover los
+    píxeles lo hace la app (aquí y en el teléfono), porque grid_sample no es para la NPU."""
+
+    def __init__(self, base=32, red="resnet34", max_desp=0.10, max_color=0.10):
+        super().__init__()
+        self.red = ResNetUNet(base, salidas=5) if red == "resnet34" else Pix2Pix(base, salidas=5)
+        self.base, self.MULTIPLO = self.red.base, self.red.MULTIPLO
+        self.register_buffer("limites", torch.tensor([float(max_desp), float(max_color)]))
+        with torch.no_grad():  # al empezar no mueve nada (como iniciar_residual_identidad)
+            ultima = self.red.salida if hasattr(self.red, "salida") else self.red.u8
+            ultima.weight.mul_(0.1)
+
+    def forward(self, x):
+        return self.red(x)  # 5 canales en −1..1 (lo que sale de la NPU)
+
+    def separar(self, salida):
+        return salida[:, :2] * self.limites[0], salida[:, 2:5] * self.limites[1]
+
+    def poner_limites(self, max_desp, max_color):
+        self.limites.copy_(torch.tensor([float(max_desp), float(max_color)], device=self.limites.device))
+
+    def codificador(self):
+        return self.red.codificador() if hasattr(self.red, "codificador") else []
+
+    def cargar_existente(self, pesos):
+        return self.red.cargar_existente(pesos)
+
+    def para_exportar(self):
+        return self.red.para_exportar() if hasattr(self.red, "para_exportar") else self.red
+
+
+def predecir(net, x, limite=None):
+    """La foto que propone el modelo (sin recortar a 0–1) y, si es 🌀, (flujo, color).
+    `limite` (n×1×h×w, 0–1): dónde puede cambiar (la silueta)."""
+    salida = net(x).float()
+    if isinstance(net, Deformacion):
+        flujo, color = net.separar(salida)
+        if limite is not None:
+            flujo, color = flujo * limite, color * limite
+        return deformar(x[:, :3].float(), flujo) + color, (flujo, color)
+    corr = salida if limite is None else salida * limite
+    return x[:, :3].float() + corr, None
+
+
+TIPOS = {"color": MiEdicion, "transformacion": Pix2Pix, "deformacion": Deformacion}
 # modelos de transformación guardados antes del 6-dic-2026 (sin «arq»): la red propia de 5 niveles
-ARQUITECTURAS = {"pix2pix": Pix2Pix, "unet5": Transformacion, "mi_edicion": MiEdicion, "resnet34": ResNetUNet}
+ARQUITECTURAS = {"pix2pix": Pix2Pix, "unet5": Transformacion, "mi_edicion": MiEdicion, "resnet34": ResNetUNet,
+                 "deform_resnet34": lambda base=32: Deformacion(base, "resnet34"),
+                 "deform_pix2pix": lambda base=64: Deformacion(base, "pix2pix")}
 
 
 def crear(tipo="color", base=None, arq=None):
@@ -360,14 +426,18 @@ def crear(tipo="color", base=None, arq=None):
 
 
 def arq_de(modelo):
+    if isinstance(modelo, Deformacion):
+        return "deform_resnet34" if isinstance(modelo.red, ResNetUNet) else "deform_pix2pix"
     return {Pix2Pix: "pix2pix", Transformacion: "unet5", MiEdicion: "mi_edicion", ResNetUNet: "resnet34"}[type(modelo)]
 
 
 def juez_para(modelo):
-    return JuezDoble() if isinstance(modelo, (Pix2Pix, ResNetUNet)) else Juez()
+    return JuezDoble() if isinstance(modelo, (Pix2Pix, ResNetUNet, Deformacion)) else Juez()
 
 
 def multiplo(tipo, arq=None):
+    if (arq or "").startswith("deform_"):
+        return ResNetUNet.MULTIPLO if arq.endswith("resnet34") else Pix2Pix.MULTIPLO
     return getattr(ARQUITECTURAS[arq] if arq else TIPOS[tipo], "MULTIPLO", 8)
 
 
@@ -394,6 +464,24 @@ def fondo(antes):
 def silueta(img, ref, umbral=0.08, ancho=0.02):
     """1 = cuerpo, 0 = fondo, suave en el contorno."""
     return torch.sigmoid(((img - ref).abs().amax(1, keepdim=True) - umbral) / ancho)
+
+
+def interior_cuerpo(antes, persona=None, banda=0.06):
+    """De tu proyecto anterior (mascara_interior): el cuerpo sin una franja de `banda` junto al contorno.
+    None si en ninguna foto del lote se sabe dónde está la persona."""
+    ref, liso = fondo(antes)
+    cuerpo = (silueta(antes, ref) > 0.5).float()
+    sabe = liso
+    if persona is not None:
+        tiene = persona.flatten(1).amin(1) >= 0
+        cuerpo = torch.where(tiene[:, None, None, None], (persona > 0.5).float(), cuerpo)
+        sabe = liso | tiene
+    if not bool(sabe.any()):
+        return None
+    k = max(1, round(banda * antes.shape[-1]))
+    fuera = 1.0 - cuerpo
+    fuera = F.max_pool2d(F.max_pool2d(fuera, (1, 2 * k + 1), 1, (0, k)), (2 * k + 1, 1), 1, (k, 0))
+    return (1.0 - fuera) * sabe.float()[:, None, None, None]
 
 
 MARGEN_SILUETA = 0.04  # cuánto puede salirse el cambio del contorno del «antes» (fracción del lado)
@@ -424,6 +512,8 @@ def parametros(m):
 
 
 def tipo_de(modelo):
+    if isinstance(modelo, Deformacion):
+        return "deformacion"
     return "transformacion" if isinstance(modelo, (Transformacion, Pix2Pix, ResNetUNet)) else "color"
 
 

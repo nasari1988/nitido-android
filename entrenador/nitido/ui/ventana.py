@@ -3,7 +3,7 @@ from PySide6.QtCore import Qt, QThread, QUrl, Signal
 from PySide6.QtGui import QAction, QDesktopServices, QGuiApplication, QKeySequence
 from PySide6.QtWidgets import (QApplication, QComboBox, QDialog, QDialogButtonBox, QFormLayout, QHBoxLayout,
                                QInputDialog, QLabel, QMainWindow, QPlainTextEdit, QPushButton, QSpinBox,
-                               QStackedWidget, QVBoxLayout, QWidget)
+                               QSizePolicy, QStackedWidget, QVBoxLayout, QWidget)
 
 from .. import VERSION, acceso, instalar, proyecto, rutas
 from ..registro import log
@@ -265,12 +265,14 @@ class Ventana(QMainWindow):
         tipo_actual = en.get("tipo", "color")
         d = QDialog(self)
         d.setWindowTitle("Ajustes avanzados del entrenamiento")
-        d.setMinimumWidth(720)
+        d.setMinimumWidth(900)
         f = QFormLayout(d)
         f.setSpacing(14)
 
         # tipo de modelo: dos tarjetas elegibles
-        tipos = {"transformacion": ("Transformación", "Aprende a cambiar contenido, como la ropa. Pix2pix propio, "
+        tipos = {"deformacion": ("🌀 Deformación", "Mueve la piel y la ropa reales para cambiar la silueta, con "
+                                                  "sombras ligeras. El ⭐ de tu proyecto anterior."),
+                 "transformacion": ("Transformación", "Aprende a cambiar contenido, como la ropa. Pix2pix propio, "
                                                       "sin modelos de terceros."),
                  "color": ("Tono y color", "Solo ajusta color, tono y luz. Más chico y rápido.")}
         def tarjetas(opciones, alto=124):
@@ -281,7 +283,7 @@ class Ventana(QMainWindow):
             for clave, (titulo, desc) in opciones.items():
                 b = QPushButton()
                 b.setCheckable(True)
-                b.setMinimumSize(250, alto)
+                b.setMinimumSize(200, alto)
                 b.setStyleSheet(f"QPushButton{{text-align:left;padding:0;min-height:{alto}px}}"
                                 "QPushButton:checked{border:2px solid #0B7A67;background:#E3F4F0}")
                 vb = QVBoxLayout(b)
@@ -293,10 +295,11 @@ class Ventana(QMainWindow):
                     vb.addWidget(l)
                 botones[clave] = b
                 hl.addWidget(b, 1)
-            caja.setMinimumHeight(alto + 4)
+            caja.setMinimumHeight(alto + 16)
+            caja.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Fixed)
             return caja, botones
 
-        caja_tipo, botones_tipo = tarjetas(tipos)
+        caja_tipo, botones_tipo = tarjetas(tipos, 140)
         f.addRow("Tipo de modelo:", caja_tipo)
         # punto de partida (solo transformación): de cero o desde el modelo existente autorizado (terceros.py)
         caja_partida, botones_partida = tarjetas(
@@ -313,7 +316,7 @@ class Ventana(QMainWindow):
             d.partida = k
             for kk, bb_ in botones_partida.items():
                 bb_.setChecked(kk == k)
-            fijo = k == "existente" and d.tipo == "transformacion"
+            fijo = k == "existente" and d.tipo in ("transformacion", "deformacion")
             base.setEnabled(not fijo)
             i_fijo = base.findData(-1)
             if fijo and i_fijo < 0:
@@ -335,15 +338,27 @@ class Ventana(QMainWindow):
         lote.setRange(1, 16)
         for w in (lado, vueltas, lote, base):
             w.setMinimumHeight(36)
+        etapas = QComboBox()
+        etapas.addItem("Sí: primero la forma, luego las sombras", True)
+        etapas.addItem("No: forma y sombras desde el principio", False)
+        etapas.setMinimumHeight(36)
+        etapas.setCurrentIndex(0 if en.get("etapas", True) else 1)
+        f.addRow("Por etapas:", etapas)
+        nota_etapas = etiqueta("Como tu plan «⭐ Silueta por etapas»: 60 % de las vueltas solo forma, después forma y "
+                               "sombras. Se detiene solo si deja de mejorar.", "lbl", ajustar=True)
+        f.addRow("", nota_etapas)
         f.addRow("Tamaño de trabajo:", lado)
         f.addRow("Vueltas:", vueltas)
         f.addRow("Lote inicial:", lote)
         f.addRow("Tamaño del modelo:", base)
         TAMANOS = {"color": ((16, "Chico (más rápido)"), (24, "Normal"), (32, "Grande (más detalle, más lento)")),
                    "transformacion": ((32, "Chico (más rápido)"), (48, "Mediano"),
-                                      (64, "Como tu proyecto anterior (recomendado)"))}
+                                      (64, "Como tu proyecto anterior (recomendado)")),
+                   "deformacion": ((32, "Chico (más rápido)"), (48, "Mediano"),
+                                   (64, "Como tu proyecto anterior (recomendado)"))}
         SUGERIDO = {"color": {"lado": 768, "vueltas": 80, "lote": 4, "base": 24},
-                    "transformacion": {"lado": 512, "vueltas": 90, "lote": 1, "base": 64}}
+                    "transformacion": {"lado": 512, "vueltas": 90, "lote": 1, "base": 64},
+                    "deformacion": {"lado": 512, "vueltas": 150, "lote": 1, "base": 64}}
 
         def poner(tipo, valores):
             for k, b in botones_tipo.items():
@@ -357,10 +372,11 @@ class Ventana(QMainWindow):
             i = base.findData(int(valores.get("base", 0)))
             base.setCurrentIndex(i if i >= 0 else max(0, base.findData(SUGERIDO[tipo]["base"])))
             d.tipo = tipo
-            for w_ in (col_partida, nota_partida):
-                w_.setVisible(tipo == "transformacion")
+            for w_, visible in ((col_partida, tipo != "color"), (nota_partida, tipo != "color"),
+                                (etapas, tipo == "deformacion"), (nota_etapas, tipo == "deformacion")):
+                w_.setVisible(visible)
                 if f.labelForField(w_) is not None:
-                    f.labelForField(w_).setVisible(tipo == "transformacion")
+                    f.labelForField(w_).setVisible(visible)
             elegir_partida(d.partida)
 
         for k, b in botones_tipo.items():
@@ -381,7 +397,7 @@ class Ventana(QMainWindow):
             return
         nuevo = {"tipo": d.tipo, "lado": lado.currentData(), "vueltas": vueltas.value(), "lote": lote.value(),
                  "base": base.currentData() if base.currentData() != -1 else int(en.get("base", 64)), "receta": 2,
-                 "partida": d.partida if d.tipo == "transformacion" else "cero"}
+                 "partida": d.partida if d.tipo != "color" else "cero", "etapas": bool(etapas.currentData())}
         cambio_lado = nuevo["lado"] != int(en.get("lado", 768))
         de_cero = cambio_lado or nuevo["tipo"] != tipo_actual or nuevo["base"] != int(en.get("base", 24)) \
             or nuevo["partida"] != en.get("partida", "cero")

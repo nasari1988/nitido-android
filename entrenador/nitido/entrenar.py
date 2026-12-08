@@ -21,7 +21,7 @@ from PIL import Image
 # tasa fija la 1.ª mitad y bajando en línea recta la 2.ª, solo espejo (girar personas confunde)
 AJUSTES_TIPO = {"color": {},
                 "transformacion": {"lado": 512, "vueltas": 200, "lote": 1, "base": 64, "lr": 2e-4, "lr_juez": 2e-4,
-                                   "peso_juez": 0.01, "calentamiento": 0.0, "peso_mse": 0.0, "peso_mse_juez": 0.0,
+                                   "peso_juez": 0.05, "calentamiento": 0.0, "peso_mse": 0.0, "peso_mse_juez": 0.0,
                                    "silueta": 0.2, "limitar_silueta": True, "peso_rasgos": 0.1, "decaimiento": "lineal", "recorte": 5.0,
                                    # de tu proyecto anterior: las zonas que cambian pesan 5 veces más,
                                    # aumentos geométricos leves y copia promediada (EMA)
@@ -30,7 +30,16 @@ AJUSTES_TIPO = {"color": {},
                                    # FP32: en la GTX 1650 (sin núcleos tensor) FP16 casi no acelera y aquí
                                    # producía valores inválidos (nan)
                                    "fp16": False}}
-AJUSTES_BASE = {"peso_rasgos": 0.0, "limitar_silueta": False, "margen_silueta": 0.04, "peso_mse": 10.0, "peso_mse_juez": 2.0, "silueta": 0.0, "decaimiento": "coseno", "peso_cambio": 0.0, "umbral_cambio": 0.05, "aumentos_leves": False, "ema": 0.0,
+AJUSTES_TIPO["deformacion"] = dict(
+    AJUSTES_TIPO["transformacion"],
+    # tu «⭐ Recomendado: silueta natural» y tu plan «⭐ Silueta por etapas» (plan_fases.py / train.py):
+    # L1 ×100, juez ×1, silueta ×20, suavidad ×50, color ×5, interior «suave» ×60 con franja de 6 %
+    # (aquí todo dividido entre 100); 1.ª etapa solo forma (mueve hasta 8 %, sin color), 2.ª forma y sombras
+    # (mueve hasta 10 %, color hasta 10 %); se pasa a la 2.ª a 60 % de las vueltas o antes si deja de mejorar
+    peso_juez=0.01, suavidad=0.5, peso_color=0.05, interior=0.6, banda=0.06, etapas=True, etapa1=0.6,
+    max_desp=0.10, max_color=0.10)
+AJUSTES_BASE = {"suavidad": 0.0, "peso_color": 0.0, "interior": 0.0, "banda": 0.06, "etapas": False,
+                "etapa1": 0.6, "max_desp": 0.10, "max_color": 0.10, "paciencia": 25, "peso_rasgos": 0.0, "limitar_silueta": False, "margen_silueta": 0.04, "peso_mse": 10.0, "peso_mse_juez": 2.0, "silueta": 0.0, "decaimiento": "coseno", "peso_cambio": 0.0, "umbral_cambio": 0.05, "aumentos_leves": False, "ema": 0.0,
                 "tipo": "color", "fp16": True, "lado": 768, "vueltas": 80, "lote": 4, "base": 24, "lr": 5e-4, "recorte": 0.5, "espejo": True, "giros": True,
                 "usar_cpu": False, "semilla": 7}
 
@@ -156,6 +165,21 @@ def perdida_juez(juez, x, objetivo, falsa):
                for (r, _), (f, _) in zip(reales, falsos)) / len(reales)
 
 
+def _suavidad(flujo):
+    """De tu proyecto anterior: castiga cambios bruscos del movimiento entre vecinos."""
+    return (flujo[:, :, :, 1:] - flujo[:, :, :, :-1]).abs().mean() + (flujo[:, :, 1:] - flujo[:, :, :-1]).abs().mean()
+
+
+def _rigidez(flujo, dentro):
+    """De tu proyecto anterior (rigidez_interior): dentro del cuerpo el movimiento es parejo; el ajuste se
+    concentra en la franja del contorno."""
+    ix = dentro[:, :, :, 1:] * dentro[:, :, :, :-1]
+    iy = dentro[:, :, 1:, :] * dentro[:, :, :-1, :]
+    dx = (flujo[:, :, :, 1:] - flujo[:, :, :, :-1]).abs() * ix
+    dy = (flujo[:, :, 1:, :] - flujo[:, :, :-1, :]).abs() * iy
+    return dx.sum() / (ix.sum() * 2).clamp(min=1.0) + dy.sum() / (iy.sum() * 2).clamp(min=1.0)
+
+
 def perdida_silueta(pred, objetivo, antes, m):
     """Que el contorno del cuerpo coincida con tu «después». Solo en fotos con fondo liso."""
     from . import modelo as M
@@ -184,7 +208,7 @@ def proceso(carpeta_proyecto, ajustes, salida, ordenes, reanudar=False):
         tipo = ajustes.get("tipo", "color")
         aj = dict(AJUSTES_BASE, **AJUSTES_TIPO.get(tipo, {}))
         aj.update(ajustes)
-        if tipo == "transformacion":
+        if tipo in ("transformacion", "deformacion"):
             aj["giros"] = False
         _entrenar(Path(carpeta_proyecto), aj, salida, ordenes, reanudar)
     except Exception as e:  # noqa: BLE001
@@ -227,11 +251,17 @@ def _entrenar(carpeta, aj, salida, ordenes, reanudar):
 
     dir_modelo = carpeta / "modelo"
     dir_modelo.mkdir(exist_ok=True)
-    gan = aj["tipo"] == "transformacion"
+    gan = aj["tipo"] in ("transformacion", "deformacion")
     amp = {"si": cuda and bool(aj["fp16"])}  # media precisión; se apaga sola si aparecen valores inválidos
-    existente = aj["tipo"] == "transformacion" and aj.get("partida") == "existente"
-    arq = "resnet34" if existente else None
+    existente = gan and aj.get("partida") == "existente"
+    if aj["tipo"] == "deformacion":
+        arq = "deform_resnet34" if existente else "deform_pix2pix"
+    else:
+        arq = "resnet34" if existente else None
     net = M.crear(aj["tipo"], 32 if existente else aj["base"], arq)
+    deforma = isinstance(net, M.Deformacion)
+    if deforma:
+        net.poner_limites(aj["max_desp"], aj["max_color"])
     if aj["lado"] % M.multiplo(aj["tipo"], arq):
         raise RuntimeError(f"este modelo necesita un tamaño de trabajo múltiplo de {M.multiplo(aj['tipo'], arq)}")
     if existente and not (reanudar and (dir_modelo / "ultima.pt").exists()):
@@ -384,9 +414,12 @@ def _entrenar(carpeta, aj, salida, ordenes, reanudar):
                                        num_workers=trabajadores, persistent_workers=trabajadores > 0, pin_memory=cuda)
         return cargadores[n]
 
+    corte = [0]  # 🌀 por etapas: vuelta en que empieza la 2.ª etapa (0 = sin etapas)
+
     def guardar_ultima(v):
         extra = {"opt": opt.state_dict(), "escala": escala.state_dict(), "vuelta": v,
-                 "mejor": mejor, "historial": historial, "lote": lote, "lado": aj["lado"], "figura": con_figura}
+                 "mejor": mejor, "historial": historial, "lote": lote, "lado": aj["lado"], "figura": con_figura,
+                 "corte": corte[0]}
         if gan:
             extra.update(juez=juez.state_dict(), opt_juez=opt_j.state_dict())
         if ema_net is not None:
@@ -430,7 +463,24 @@ def _entrenar(carpeta, aj, salida, ordenes, reanudar):
     salida.put({"tipo": "estado", "estado": "entrenando"})
     t_inicio = time.time()
     v = vuelta0
+    # 🌀 por etapas: primero solo la forma, luego forma y sombras (como tu plan «⭐ Silueta por etapas»)
+    corte[0] = int(aj["vueltas"] * aj["etapa1"]) if (deforma and aj["etapas"]) else 0
+    if deforma and aj["etapas"] and reanudar and (dir_modelo / "ultima.pt").exists():
+        corte[0] = int(torch.load(dir_modelo / "ultima.pt", map_location="cpu", weights_only=True).get("corte", corte[0]))
+    if deforma:
+        log("🌀 deformación: mueve los píxeles reales (hasta ±{:.0f} % de media foto) y suma color (hasta ±{:.0f} %)"
+            .format(aj["max_desp"] * 100, aj["max_color"] * 100)
+            + (f" · por etapas: hasta la vuelta {corte[0]} solo la forma" if corte[0] else ""))
+    sin_mejora = 0
     while v < aj["vueltas"]:
+        if deforma:
+            etapa1 = v < corte[0]
+            lims = (min(0.08, aj["max_desp"]), 0.0) if etapa1 else (aj["max_desp"], aj["max_color"])
+            net.poner_limites(*lims)
+            if ema_net is not None:
+                ema_net.poner_limites(*lims)
+            if corte[0] and v == corte[0] and v > vuelta0:
+                log("2.ª etapa: ahora también sombras y color (sigue la misma red, como en tu plan)")
         net.train()
         con_juez = gan and v >= vueltas_sin_juez
         if gan and v == vueltas_sin_juez and v > vuelta0:
@@ -454,10 +504,8 @@ def _entrenar(carpeta, aj, salida, ordenes, reanudar):
                 with torch.autocast("cuda", dtype=torch.float16, enabled=amp["si"]):
                     # sin recortar a 0–1 aquí: el recorte frena el aprendizaje (solo se recorta al aplicar)
                     # L1 + MSE: el MSE saca al modelo de «no cambiar nada» mucho más rápido que L1 solo
-                    corr = net(x).float()
-                    if aj["limitar_silueta"]:
-                        corr = corr * M.limite_silueta(x[:, :3], pers, aj["margen_silueta"])
-                    pred = x[:, :3] + corr
+                    lim = M.limite_silueta(x[:, :3], pers, aj["margen_silueta"]) if aj["limitar_silueta"] else None
+                    pred, partes = M.predecir(net, x, lim)
                     if aj["peso_cambio"]:
                         w = (1 + aj["peso_cambio"] * zona_cambio(x[:, :3], objetivo, aj["umbral_cambio"])) * m
                         err, n = (pred - objetivo) * w, (w.sum() * 3).clamp(min=1)
@@ -471,6 +519,13 @@ def _entrenar(carpeta, aj, salida, ordenes, reanudar):
                         perdida = perdida + peso_mse * (err ** 2).sum() / n
                     if aj["silueta"]:
                         perdida = perdida + aj["silueta"] * perdida_silueta(pred, objetivo, x[:, :3], m)
+                    if partes is not None:  # 🌀: movimiento suave, poco color y el interior se mueve parejo
+                        flujo, color = partes
+                        perdida = perdida + aj["suavidad"] * _suavidad(flujo) + aj["peso_color"] * color.abs().mean()
+                        if aj["interior"]:
+                            dentro = M.interior_cuerpo(x[:, :3], pers, aj["banda"])
+                            if dentro is not None:
+                                perdida = perdida + aj["interior"] * _rigidez(flujo, dentro)
                     # el relleno (lo que se agregó para hacer la foto cuadrada) no se toca: ahí la corrección
                     # debe ser cero. Así no inventa cosas en el relleno que luego se cuelen a la orilla de la foto
                     fuera = 1 - m
@@ -562,7 +617,7 @@ def _entrenar(carpeta, aj, salida, ordenes, reanudar):
                     x, objetivo, m = torch.cat([t[:, :3], t[:, 6:7]], 1), t[:, 3:6], t[:, 6:7]
                     lim = (M.limite_silueta(x[:, :3].float(), t[:, 7:8].float(), aj["margen_silueta"])
                            if aj["limitar_silueta"] else None)
-                    pred = M.aplicar_correccion(x[:, :3].float(), modelo_eval(x).float(), lim)
+                    pred = M.predecir(modelo_eval, x, lim)[0].clamp(0, 1)
                     if aj["peso_cambio"]:
                         m = m * zona_cambio(x[:, :3], objetivo, aj["umbral_cambio"])
                     p_i = parecido(pred, x[:, :3].float(), objetivo, m)
@@ -581,6 +636,7 @@ def _entrenar(carpeta, aj, salida, ordenes, reanudar):
         p_vistos, _ = medir(ds_vistos)
         historial.append(round(p, 3))
         es_mejor = p > mejor
+        sin_mejora = 0 if es_mejor else sin_mejora + 1
         if es_mejor:
             mejor = p
             M.guardar(dir_modelo / "mejor.pt", modelo_eval, {"vuelta": v, "parecido": p, "lado": aj["lado"],
@@ -599,4 +655,14 @@ def _entrenar(carpeta, aj, salida, ordenes, reanudar):
         log(f"vuelta {v + 1}: parecido {p:.2f} %" + (" · nueva mejor, guardada" if es_mejor else f" (mejor {mejor:.2f} %)")
             + f" · en tus pares de entrenamiento: {p_vistos:.1f} %")
         v += 1
+        # parada automática, como la «paciencia» de tu proyecto anterior
+        if aj["paciencia"] and sin_mejora >= aj["paciencia"]:
+            if deforma and v < corte[0]:
+                corte[0] = v
+                sin_mejora = 0
+                log(f"la forma ya no mejora desde hace {aj['paciencia']} vueltas: paso a la 2.ª etapa")
+            else:
+                log(f"parada automática: {aj['paciencia']} vueltas sin mejorar en tus pares reservados · "
+                    f"tu mejor modelo ({mejor:.2f} %) ya está guardado")
+                break
     salida.put({"tipo": "fin", "motivo": "terminado", "mejor": mejor})

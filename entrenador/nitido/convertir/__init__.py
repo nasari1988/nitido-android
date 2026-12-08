@@ -95,7 +95,8 @@ def exportar(ruta_pt, destino, lado):
             "parametros": M.parametros(net), "figura": bool(getattr(net, "figura", False)),
             "limite_silueta": bool(getattr(net, "limite_silueta", False)),
             "margen_silueta": float(getattr(net, "margen_silueta", MARGEN_SILUETA)),
-            "persona": bool(getattr(net, "persona", False))}
+            "persona": bool(getattr(net, "persona", False)),
+            "deformacion": ([float(q) for q in net.limites] if isinstance(net, M.Deformacion) else None)}
 
 
 def simular_cuantizado(onnx_path, sim_path, calib):
@@ -115,22 +116,33 @@ def simular_cuantizado(onnx_path, sim_path, calib):
                     extra_options={"UseQDQContribOps": True, "ActivationSymmetric": False})
 
 
-def comparar(onnx_path, sim_path, muestras, carpeta_imgs):
-    """Corre el ONNX original y el cuantizado simulado; devuelve números y deja 3 imágenes para la ventana."""
+def _foto_de(x, y, limites):
+    """La foto que resulta de la salida del modelo: foto + corrección, o 🌀 mover + color."""
+    if y.shape[1] == 5 and limites:
+        import torch
+
+        from ..modelo import deformar
+        flujo = torch.from_numpy(y[:, :2] * limites[0])
+        color = torch.from_numpy(y[:, 2:5] * limites[1])
+        return np.clip((deformar(torch.from_numpy(x[:, :3]), flujo) + color).numpy(), 0, 1)
+    return np.clip(x[:, :3] + y, 0, 1)
+
+
+def comparar(onnx_path, sim_path, muestras, carpeta_imgs, limites=None):
+    """Corre el ONNX original y el cuantizado simulado; devuelve números y deja 3 imágenes para la ventana.
+    Se compara la foto resultante (en 🌀 también el movimiento: un error en él se nota en la foto)."""
     import onnxruntime as ort
     a = ort.InferenceSession(str(onnx_path), providers=["CPUExecutionProvider"])
     b = ort.InferenceSession(str(sim_path), providers=["CPUExecutionProvider"])
     difs, imgs = [], None
     for x in muestras[:4]:
-        ya = a.run(None, {"entrada": x})[0]
-        yb = b.run(None, {"entrada": x})[0]
+        ya = _foto_de(x, a.run(None, {"entrada": x})[0], limites)
+        yb = _foto_de(x, b.run(None, {"entrada": x})[0], limites)
         msk = x[:, 3:4] > 0.5
         d = np.abs(ya - yb)[np.broadcast_to(msk, ya.shape)]
         difs.append(d)
         if imgs is None:
-            foto = x[0, :3]
-            ra = np.clip(foto + ya[0], 0, 1)
-            rb = np.clip(foto + yb[0], 0, 1)
+            ra, rb = ya[0], yb[0]
             dd = np.clip(np.abs(ra - rb) * 10, 0, 1)
             imgs = [ra, rb, dd]
     todo = np.concatenate(difs)
@@ -219,7 +231,7 @@ def convertir(carpeta_proyecto, avisar, paso=lambda clave, estado, texto="": Non
 
     paso("comparar", "trabajo")
     muestras, _ = _entradas(carpeta, solo_reservados=True, n=4)
-    comp = comparar(onnx_path, sim, muestras, carpeta / "npu" / "comparacion")
+    comp = comparar(onnx_path, sim, muestras, carpeta / "npu" / "comparacion", exp.get("deformacion"))
     texto = f"diferencia media {comp['media']:.4f} (límite {LIMITE_MEDIA}) · 99 % bajo {comp['p99']:.4f} " \
             f"(límite {LIMITE_P99})"
     if not comp["ok"]:
@@ -245,7 +257,7 @@ def convertir(carpeta_proyecto, avisar, paso=lambda clave, estado, texto="": Non
     macs = exp["parametros"] * lado * lado / 16  # estimación gruesa, solo para la nota de abajo
     info = {"version": time.strftime("%Y%m%d-%H%M%S"), "entrenador": VERSION_APP, "proyecto": carpeta.name,
             "vuelta": exp["vuelta"], "parecido": exp["parecido"], "lado": lado,
-            "entrada": [1, 4, lado, lado], "salida": [1, 3, lado, lado],
+            "entrada": [1, 4, lado, lado], "salida": [1, 5 if exp.get("deformacion") else 3, lado, lado],
             "uso": "entrada = foto reducida y rellenada a cuadrado (repitiendo la orilla) + máscara (1 foto, 0 relleno); "
                    "salida = corrección: recortar la zona de la foto, agrandarla al tamaño original y sumarla",
             "recorte": ({"modo": "figura", "tol_fondo": preparar.TOL_FONDO, "margen": preparar.MARGEN_FIGURA,
@@ -260,6 +272,12 @@ def convertir(carpeta_proyecto, avisar, paso=lambda clave, estado, texto="": Non
             "persona": ({"modelo": "MediaPipe selfie_multiclass_256x256 float32/1", "persona": "1 - clase 0 (fondo)",
                          "entrada": "RGB 0-1, 256x256, la foto rellenada a cuadrado", "umbral": 0.5}
                         if exp.get("persona") else None),
+            "salida_modelo": ({"tipo": "deformacion", "canales": 5, "max_desp": exp["deformacion"][0],
+                        "max_color": exp["deformacion"][1],
+                        "como": "canales 0-1 = movimiento x,y (×max_desp, 1.0 = media imagen del modelo), 2-4 = color "
+                               "(×max_color, 0-1). Cada píxel toma el color de (posición + movimiento) en la foto "
+                               "grande y se suma el color; ver nitido/aplicar.py _zona_editada()"}
+                       if exp.get("deformacion") else {"tipo": "correccion", "canales": 3}),
             "sdk": sdk.VERSION, "dsp_arch": sdk.DSP_ARCH, "soc_id": sdk.SOC_ID, "comparacion": comp,
             "nota_npu": "modelo chico: medir en el teléfono si conviene CPU o NPU" if macs < 5e8 else ""}
     epctx.crear(ctx_json, destino / f"{NOMBRE}_ctx.onnx", f"{NOMBRE}.bin", sdk.VERSION, extra=info)

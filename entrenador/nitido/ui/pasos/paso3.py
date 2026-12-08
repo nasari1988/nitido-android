@@ -170,7 +170,8 @@ class Paso3(QWidget):
     def set_proyecto(self, p):
         self.p = p
         tipo = p.entreno.get("tipo", "color")
-        self.titulo.setText("Entrenar «Mi edición» · " + ("transformación" if tipo == "transformacion" else "tono y color"))
+        self.titulo.setText("Entrenar «Mi edición» · " + {"transformacion": "transformación", "deformacion": "🌀 deformación"}
+                            .get(tipo, "tono y color"))
         self._cargar_historial()
         self._botones()
         self.mostrar_estimado()
@@ -195,7 +196,7 @@ class Paso3(QWidget):
         # medidas de la autoprueba: «512» (tono y color) o «pix2pix:512» (transformación); las viejas
         # «transformacion:512» eran de la red anterior y ya no sirven
         pref = ("resnet34:" if self.p.entreno.get("partida") == "existente" else "pix2pix:") \
-            if tipo == "transformacion" else ""
+            if tipo in ("transformacion", "deformacion") else ""
         med = {k[len(pref):]: v for k, v in med.items() if (k.startswith(pref) if pref else ":" not in k)}
         if not med:
             return None
