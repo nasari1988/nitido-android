@@ -1,91 +1,51 @@
-# Nítido · Entrenador
+# Nítido Entrenador
 
-Entrena en tu PC tus propios modelos para Nítido:
+App de escritorio (PySide6) que aprende **tu edición** con pares antes/después, la convierte para la
+NPU del Poco F7 y la manda al teléfono por Wi-Fi. Tus fotos nunca salen de la PC.
 
-- **Mi estilo**: aprende tu color, luz y contraste a partir de tus fotos editadas. Pesa menos de 3 MB.
-- **Mi retoque de piel**: aprende tu retoque natural de piel (granos, manchas, rojeces; deja poros y textura) en toda la piel del cuerpo. Pesa unos 23 MB.
-
-Todo corre en tu PC. **Tus fotos nunca salen de ella**: la página del entrenador solo se abre en tu propio equipo (`127.0.0.1`), y al exportar solo se crea el archivo del modelo.
-
-## 1. Instalar (una sola vez)
-
-Probado para Pop!_OS con una GTX 1650 (4 GB).
-
-1. Controlador de NVIDIA (si aún no lo tienes):
-   ```bash
-   sudo apt install system76-driver-nvidia
-   ```
-   y reinicia.
-2. Herramientas de Python:
-   ```bash
-   sudo apt install python3-venv python3-pip curl
-   ```
-3. Desde esta carpeta:
-   ```bash
-   bash instalar.sh
-   ```
-   Crea un entorno virtual en `.venv` (no toca el Python del sistema) e instala PyTorch con CUDA, MediaPipe (para encontrar la piel) y ONNX. Al final te dice si encontró tu tarjeta.
-
-Para desinstalar todo basta con borrar la carpeta `.venv`.
-
-## 2. Abrir el entrenador
-
-```bash
-bash entrenar.sh
-```
-
-Se abre en tu navegador en `http://127.0.0.1:8765`. Para cerrarlo usa `Ctrl+C` en la terminal. Si estaba entrenando, la próxima vez sigue desde la última vuelta guardada.
-
-## 3. Tus pares
-
-Prepara dos carpetas con fotos del **mismo nombre**:
+## Instalar (una vez)
 
 ```
-~/Fotos/estilo/antes/IMG_0412.jpg      ← la foto sin editar
-~/Fotos/estilo/despues/IMG_0412.jpg    ← tu edición
+cd entrenador
+bash instalar.sh          # con la NVIDIA si el driver responde
+bash instalar.sh --cpu    # solo procesador
 ```
 
-- **Mi estilo**: 100–300 pares variados (de día, de noche, interior, exterior, personas, paisajes).
-- **Mi retoque de piel**: fotos donde se vea piel (cara y cuerpo) retocada a tu gusto. De cada foto salen varias piezas de 512 px; con 100–300 fotos ya hay más de mil piezas.
-- No recortes ni enderezes la edición: el «después» debe tener el mismo encuadre que el «antes». La página avisa si un par está desalineado o tiene otra forma y lo excluye; puedes volver a incluirlo con un toque.
-- Las fotos deben ser tuyas o de personas que te dieron permiso.
+Crea `.venv` aquí, instala PyTorch 2.7.1 con la CUDA que acepte tu driver y lo demás de
+`requisitos.txt` (versiones fijas), revisa que PyTorch vea la GTX 1650 y crea «Nítido Entrenador» en el
+menú de aplicaciones. Todo queda también en `registros/instalar-*.log`. Si cambia `requisitos.txt`,
+vuelve a correrlo.
 
-## 4. Ampliar pares
+## Abrir
 
-Cada vuelta crea variantes nuevas de tus pares, al vuelo y sin ocupar disco:
+Desde el menú de aplicaciones, o `python3 nitido_entrenador.py`.
 
-- **Igual a los dos lados**: voltear, recortes, giros leves. Cambian el encuadre, no tu edición.
-- **Solo en el «antes»**: exposición, balance de blancos, contraste, saturación, ruido, JPEG. El modelo aprende a llegar a tu edición desde fotos peores o distintas.
-- **Tu «después» nunca cambia de color.** En el retoque de piel los cambios de color se reducen al mínimo, porque ese retoque no es de color.
+## Autoprueba
 
-«Variantes por par» (20 de inicio) multiplica tus datos: 208 pares × 20 = 4,160 ejemplos por vuelta.
+`Herramientas › Autoprueba` (o `python3 nitido_entrenador.py --autoprueba`): con fotos inventadas
+prueba la preparación, el entrenamiento (con memoria llena simulada, pausa y reanudar), la aplicación a
+una foto nueva, la conversión, el envío por Wi-Fi y cuánto aguanta tu tarjeta. Deja el reporte en
+`registros/autoprueba-*.txt`; «Copiar resultado» lo copia para pegarlo en el chat.
 
-## 5. Entrenar
+## Cómo funciona
 
-| | Mi estilo | Mi retoque de piel |
-|---|---|---|
-| Qué es | 3 tablas de color 3D (33³) que una red diminuta mezcla para cada foto | U-Net residual pequeña (~5.7 millones de pesos) |
-| Piezas | 384 px, lote 8 | 512 px, lote 4, media precisión |
-| Vueltas | 40 | 60 |
-| Tiempo en GTX 1650 | menos de una hora | 6–12 h según tus fotos (déjalo de noche) |
+1. **Cargar pares**: empareja por nombre, alinea solo (movimiento, giro leve, tamaño, recorte de la
+   edición), rellena a cuadrado repitiendo la orilla y reduce sin deformar. Lo que no se puede alinear
+   se aparta; nada se borra.
+2. **Aumentos**: espejo y giros de 90° (8 variantes por par; cada vuelta usa una al azar). Nunca recortes ni cambios de color. Tamaño de trabajo inicial: 768×768.
+3. **Tipo de modelo** (Entrenamiento › Ajustes avanzados): «Transformación» (pix2pix propio con juez,
+   para cambiar contenido como la ropa; 512×512, solo espejo) o «Tono y color» (U-Net chica que solo
+   corrige color y tono). Cambiar de tipo empieza de cero y guarda el modelo anterior en `modelo-anterior-…`.
+   **Entrenar**: U-Net chica (solo operaciones que la NPU hace bien) en un proceso aparte; el lote baja
+   solo si se llena la memoria; pausar guarda y se puede reanudar después; se guarda la mejor vuelta.
+   «Parecido» = cuánto de tu edición reproduce en pares que no vio (0 % nada, 100 % igual a ti).
+4. **Probar**: aplica la mejor vuelta a una carpeta; la corrección se calcula reducida y se suma a la foto
+   original a resolución completa.
+5. **Mandar**: ONNX opset 17 de entrada fija → simulación W8A16 y comparación (si se aleja, no se manda
+   nada) → QAIRT 2.42.0.251225 (v73, SoC 43; se descarga solo) → `mi_edicion.bin`,
+   `mi_edicion_ctx.onnx`, `mi_edicion_ctx.onnx.json` (con clave `info`) → Wi-Fi con QR y clave de un
+   solo uso.
 
-- **Parecido a tu edición** es la medida principal. Se calcula con fotos que el modelo nunca ve al entrenar (un 10 % que se aparta). 100 % sería igual a tu edición y 0 % igual a no hacer nada.
-- En cada vuelta se guardan unos ejemplos (antes · modelo · tu edición) y una copia del modelo. También se conserva aparte la mejor vuelta.
-- Puedes pausar, seguir o detener. «Desde cero» borra lo entrenado de ese modelo.
+## Qué no sube a GitHub
 
-## 6. Probar y exportar
-
-- **Probar**: indica una carpeta con fotos nuevas y verás el antes y el resultado lado a lado, con el tiempo que tardó.
-- **Exportar**: crea `proyectos/<modelo>/exportado/<modelo>_vN/` con:
-  - `mi_estilo.onnx` (entrada `mini` 1×3×256×256, salida `tabla` 3×33×33×33) o `mi_piel.onnx` (entrada `pieza` 1×3×512×512, salida `retocada`);
-  - `info.json` con la versión, el parecido y la revisión del ONNX contra PyTorch;
-  - en Mi estilo, también `mi_estilo_ejemplo.cube`, una tabla de ejemplo que puedes abrir en otros programas.
-
-El siguiente paso, mandar el modelo al teléfono y convertirlo para la NPU, se agrega en la app y en GitHub. Solo viaja ese archivo.
-
-## Si algo falla
-
-- **«CUDA out of memory»**: en `proyectos/piel/proyecto.json` agrega `"config": {"piel": {"lote": 2}}` y vuelve a empezar la vuelta.
-- **«No encontré piel»**: revisa que exista `modelos_base/selfie_multiclass.tflite` (lo baja `instalar.sh`). Si no está, se usa el color de piel, que es menos preciso.
-- **El navegador no se abre solo**: abre `http://127.0.0.1:8765` a mano.
-- **Otro puerto**: `bash entrenar.sh --puerto 9000`.
+`.venv/`, `.venv-sdk/`, `proyectos/` (tus datos y modelos), `sdk/` (Qualcomm) y `registros/`.

@@ -1,4 +1,8 @@
+# Nada de esto sube a GitHub: entornos, proyectos con tus fotos, SDK de Qualcomm y registros
 .venv/
+.venv-sdk/
 proyectos/
-modelos_base/
+sdk/
+registros/
 __pycache__/
+*.pyc
