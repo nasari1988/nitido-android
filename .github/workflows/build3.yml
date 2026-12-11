@@ -1,0 +1,56 @@
+name: Compilar Nítido 3.0
+
+# Línea 3.0: solo la rama nitido-3. Publica v3.0.N como versión preliminar,
+# así la línea 0.2 (main / rediseno) sigue igual.
+on:
+  push:
+    branches: [nitido-3]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: nitido-3
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # 3.0.N y código 30000 + N: siempre mayor que la 0.2.x, para instalar encima
+      - name: Versión
+        run: |
+          echo "NITIDO_VERSION_NAME=3.0.${{ github.run_number }}" >> "$GITHUB_ENV"
+          echo "NITIDO_VERSION_CODE=$((30000 + ${{ github.run_number }}))" >> "$GITHUB_ENV"
+
+      - name: Descomprimir proyecto
+        run: unzip -o -q project.zip -d .
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.7"
+
+      - name: Compilar
+        run: |
+          echo "Nítido $NITIDO_VERSION_NAME (código $NITIDO_VERSION_CODE)"
+          bash ci/build.sh
+
+      - name: Publicar APK
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          EXTRA=""
+          if [ -f symbols/libsdjni.so ]; then gzip -c symbols/libsdjni.so > libsdjni-simbolos.so.gz; EXTRA="libsdjni-simbolos.so.gz"; fi
+          gh release create "v$NITIDO_VERSION_NAME" Nitido.apk $EXTRA \
+            --target "$GITHUB_SHA" \
+            --prerelease \
+            --title "Nítido $NITIDO_VERSION_NAME" \
+            --notes "Nítido 3.0 (rama nitido-3). Toca Nitido.apk para instalarla; se instala encima de la 0.2."
