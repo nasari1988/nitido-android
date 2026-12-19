@@ -176,6 +176,7 @@ fun VideoPlayerScreen(req: VideoRequest, onClose: () -> Unit) {
     var showQueue by remember { mutableStateOf(false) }
     var sourceMenu by remember { mutableStateOf(false) }
     var addToList by remember { mutableStateOf<List<String>?>(null) }
+    var pendingGo by remember { mutableStateOf<Int?>(null) }
     LaunchedEffect(Unit) { Playlists.load(ctx) }
     val path = list.getOrNull(index) ?: return
 
@@ -203,7 +204,9 @@ fun VideoPlayerScreen(req: VideoRequest, onClose: () -> Unit) {
         VideoPositions.save(ctx, cur, player.currentPosition, player.duration)
     }
     fun goTo(i: Int) {
-        if (i !in list.indices || i >= player.mediaItemCount) return
+        if (i !in list.indices) return
+        // La cola aún se está armando (carpetas grandes): se salta en cuanto esté lista.
+        if (i >= player.mediaItemCount || player.mediaItemCount != list.size) { pendingGo = i; return }
         countdown = null
         if (i != player.currentMediaItemIndex) {
             saveNow()
@@ -214,6 +217,7 @@ fun VideoPlayerScreen(req: VideoRequest, onClose: () -> Unit) {
         player.play()
     }
     fun setQueue(paths: List<String>, label: String) {
+        pendingGo = null
         if (paths.isEmpty()) return
         val cur = path
         baseList = paths
@@ -261,6 +265,7 @@ fun VideoPlayerScreen(req: VideoRequest, onClose: () -> Unit) {
         if (ci > 0) player.removeMediaItems(0, ci)
         player.addMediaItems(after)
         player.addMediaItems(0, before)
+        pendingGo?.let { pendingGo = null; goTo(it) }
     }
     // Pausa al final de cada video solo cuando hace falta esperar o preguntar.
     LaunchedEffect(PlayPrefs.videoAutoplay, PlayPrefs.videoWait, repeat) {

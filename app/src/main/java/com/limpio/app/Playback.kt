@@ -69,6 +69,21 @@ class PlaybackService : MediaSessionService() {
     }
 }
 
+/** Si se abre un solo archivo, la cola es toda su carpeta (en orden por nombre). */
+object QueueExpand {
+    /** Devuelve (lista, índice del elegido). Archivos temporales de la carpeta segura no se expanden. */
+    fun folderQueue(path: String, kind: FileKind): Pair<List<String>, Int> {
+        val f = File(path)
+        val dir = f.parentFile ?: return listOf(path) to 0
+        if (dir.absolutePath.contains("/vault_open")) return listOf(path) to 0
+        val list = dir.listFiles().orEmpty()
+            .filter { it.isFile && !it.name.startsWith(".") && FileTypes.kindOf(it.name) == kind }
+            .sortedBy { it.name.lowercase() }.map { it.absolutePath }
+        val i = list.indexOf(f.absolutePath)
+        return if (i < 0) listOf(path) to 0 else list to i
+    }
+}
+
 /** Preferencias de reproducción. */
 object PlayPrefs {
     var videoAutoplay by mutableStateOf(true)
@@ -218,7 +233,8 @@ object Music {
     }
 
     /** Reproducir archivos sueltos del explorador (los datos se leen del propio archivo). */
-    fun playFiles(ctx: Context, paths: List<String>, start: Int, label: String? = null) {
+    fun playFiles(ctx: Context, paths0: List<String>, start0: Int, label: String? = null) {
+        val (paths, start) = if (paths0.size == 1) QueueExpand.folderQueue(paths0[0], FileKind.AUDIO) else paths0 to start0
         play(ctx, paths.map { Track(it, it.substringAfterLast('/').substringBeforeLast('.'), "", "", 0) }, start, label = label)
     }
 
@@ -297,8 +313,9 @@ data class VideoRequest(val paths: List<String>, val index: Int, val source: Str
 object Playback {
     var video by mutableStateOf<VideoRequest?>(null)
 
-    fun playVideo(paths: List<String>, start: Int, source: String? = null) {
-        if (paths.isEmpty()) return
+    fun playVideo(paths0: List<String>, start0: Int, source: String? = null) {
+        if (paths0.isEmpty()) return
+        val (paths, start) = if (paths0.size == 1) QueueExpand.folderQueue(paths0[0], FileKind.VIDEO) else paths0 to start0
         Music.pause()
         val i = start.coerceIn(0, paths.lastIndex)
         video = VideoRequest(paths, i, source ?: ("Carpeta: " + File(paths[i]).parentFile?.name.orEmpty()))

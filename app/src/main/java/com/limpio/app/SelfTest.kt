@@ -91,7 +91,7 @@ class SelfTestViewModel(app: Application) : AndroidViewModel(app) {
 
     private val ctx: Context get() = getApplication()
     private val sandbox = File(Protection.rootPath, "Download/ArchivosAutoprueba")
-    val total = 34
+    val total = 35
 
     fun run() {
         if (running) return
@@ -411,6 +411,18 @@ class SelfTestViewModel(app: Application) : AndroidViewModel(app) {
                 got == expected,
                 "Encontró los ${expected.size} pares (parecido ${m.minOfOrNull { (it.score * 100).toInt() }}–${m.maxOfOrNull { (it.score * 100).toInt() }} %) en $ms ms",
                 "Pares esperados ${expected.size}, encontrados ${got.size}, correctos ${(got intersect expected).size}"
+            )
+        }
+
+        test("Siguiente al abrir un solo archivo") {
+            val dir = File(sandbox, "cola_sola").apply { deleteRecursively(); mkdirs() }
+            listOf("b.mp4", "a.mp4", "c.mp4").forEach { File(dir, it).writeText("x") }
+            val (list, i) = QueueExpand.folderQueue(File(dir, "b.mp4").absolutePath, FileKind.VIDEO)
+            dir.deleteRecursively()
+            check(
+                list.size == 3 && i == 1 && PlayOrder.next(i, list.size, false) == 2,
+                "Un video abierto solo arma la cola con su carpeta (3 videos, Siguiente y Anterior funcionan)",
+                "La cola quedó con ${list.size} elementos"
             )
         }
 
