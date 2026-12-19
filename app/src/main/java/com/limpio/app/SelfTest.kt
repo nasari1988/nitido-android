@@ -57,6 +57,7 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
@@ -91,7 +92,7 @@ class SelfTestViewModel(app: Application) : AndroidViewModel(app) {
 
     private val ctx: Context get() = getApplication()
     private val sandbox = File(Protection.rootPath, "Download/ArchivosAutoprueba")
-    val total = 35
+    val total = 36
 
     fun run() {
         if (running) return
@@ -424,6 +425,44 @@ class SelfTestViewModel(app: Application) : AndroidViewModel(app) {
                 "Un video abierto solo arma la cola con su carpeta (3 videos, Siguiente y Anterior funcionan)",
                 "La cola quedó con ${list.size} elementos"
             )
+        }
+
+        test("Video con controles multimedia") {
+            val files = (1..3).map { k -> File(sandbox, "control$k.wav").also { writeTone(it, 3) } }
+            withContext(Dispatchers.Main) {
+                val p = ExoPlayer.Builder(ctx, FreshVideoRenderersFactory(ctx)).build()
+                var session: androidx.media3.session.MediaSession? = null
+                var controller: androidx.media3.session.MediaController? = null
+                try {
+                    p.volume = 0f
+                    p.setMediaItems(files.map { videoItem(it.absolutePath) })
+                    p.prepare()
+                    session = androidx.media3.session.MediaSession.Builder(ctx, p).setId("autoprueba_video").build()
+                    val future = androidx.media3.session.MediaController.Builder(ctx, session.token).buildAsync()
+                    controller = withTimeoutOrNull(5_000) {
+                        suspendCancellableCoroutine { c ->
+                            future.addListener({ if (c.isActive) c.resume(runCatching { future.get() }.getOrNull()) },
+                                androidx.core.content.ContextCompat.getMainExecutor(ctx))
+                        }
+                    }
+                    if (controller == null) return@withContext fail("Android no aceptó el control multimedia")
+                    // Como un botón de audífonos o del carro:
+                    controller.seekToNextMediaItem()
+                    delay(400)
+                    val afterNext = p.currentMediaItemIndex
+                    controller.seekToPreviousMediaItem()
+                    delay(400)
+                    val afterPrev = p.currentMediaItemIndex
+                    val title = controller.mediaMetadata.title?.toString()
+                    check(
+                        afterNext == 1 && afterPrev == 0 && title == "control1",
+                        "Siguiente y Anterior desde fuera funcionan; título visible: $title",
+                        "Después de Siguiente: ${afterNext + 1}; después de Anterior: ${afterPrev + 1}; título: $title"
+                    )
+                } finally {
+                    controller?.release(); session?.release(); p.release()
+                }
+            }
         }
 
         test("Recordar posición de video") {

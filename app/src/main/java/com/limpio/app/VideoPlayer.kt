@@ -96,6 +96,8 @@ import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
+import androidx.media3.common.MediaMetadata
+import androidx.media3.session.MediaSession
 import androidx.media3.common.MimeTypes
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
@@ -128,6 +130,11 @@ fun videoItems(paths: List<String>): List<MediaItem> {
 
 fun videoItem(path: String, siblings: Collection<String>? = null): MediaItem {
     val b = MediaItem.Builder().setUri(Uri.fromFile(File(path))).setMediaId(path)
+        // Título para el carro, los audífonos, el reloj y la pantalla de bloqueo.
+        .setMediaMetadata(
+            MediaMetadata.Builder().setTitle(File(path).nameWithoutExtension)
+                .setArtist(File(path).parentFile?.name).setMediaType(MediaMetadata.MEDIA_TYPE_VIDEO).build()
+        )
     MediaUtil.findSubtitle(File(path), siblings)?.let { sub ->
         val mime = when (sub.extension.lowercase()) {
             "vtt" -> MimeTypes.TEXT_VTT
@@ -160,6 +167,11 @@ fun VideoPlayerScreen(req: VideoRequest, onClose: () -> Unit) {
     val player = remember {
         ExoPlayer.Builder(ctx, FreshVideoRenderersFactory(ctx))
             .setSeekBackIncrementMs(10_000).setSeekForwardIncrementMs(10_000).build()
+    }
+    // Controles multimedia (audífonos, carro por Bluetooth, reloj): el video se registra en Android
+    // como reproductor, igual que la música. Siguiente/Anterior usan la misma cola.
+    val session = remember {
+        try { MediaSession.Builder(ctx, player).setId("video").build() } catch (e: Exception) { null }
     }
     // Vigilante: si tras pasar al siguiente no aparece imagen pero el audio avanza, se reinicia la imagen.
     var frameShownAt by remember { mutableStateOf(0L) }
@@ -321,6 +333,7 @@ fun VideoPlayerScreen(req: VideoRequest, onClose: () -> Unit) {
         onDispose {
             saveNow()
             player.removeListener(listener)
+            session?.release()
             player.release()
             (activity as? ComponentActivity)?.removeOnPictureInPictureModeChangedListener(pipListener)
             insets?.show(WindowInsetsCompat.Type.systemBars())
