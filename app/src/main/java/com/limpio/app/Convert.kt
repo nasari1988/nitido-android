@@ -141,6 +141,82 @@ object FileMove {
     }
 }
 
+/** El trabajo de convertir un video (lo usan la conversión individual y el lote). */
+object ConvertCore {
+    fun countExtra(path: String): String? {
+        val ex = android.media.MediaExtractor()
+        return try {
+            ex.setDataSource(path)
+            var audio = 0; var subs = 0
+            for (i in 0 until ex.trackCount) {
+                val m = ex.getTrackFormat(i).getString(android.media.MediaFormat.KEY_MIME).orEmpty()
+                if (m.startsWith("audio/")) audio++
+                else if (m.startsWith("text/") || m.contains("subrip") || m.contains("tx3g") || m.contains("vtt") || m.startsWith("application/x-subrip")) subs++
+            }
+            listOfNotNull(
+                if (audio > 1) "$audio audios" else null,
+                if (subs > 0) "$subs ${if (subs == 1) "subtítulo" else "subtítulos"}" else null
+            ).joinToString(" y ").ifEmpty { null }
+        } catch (e: Exception) { null } finally { ex.release() }
+    }
+
+
+    /** Convierte, verifica y guarda. Lanza el motivo si algo falla (la copia se borra; el original queda intacto). */
+    suspend fun process(
+        ctx: Context, src: String, p: VideoProbe, mode: ConvertMode, replace: Boolean, extraTracks: String?,
+        onStep: (ConvertStep) -> Unit, onProgress: (Float) -> Unit
+    ): Pair<String, BackupEntry?> {
+        val srcFile = File(src)
+        val dir = srcFile.parentFile ?: throw java.io.IOException("Carpeta no válida")
+        val tmp = File(dir, ".convirtiendo_" + srcFile.nameWithoutExtension + ".mp4")
+        try {
+            if (dir.usableSpace < ConvertMath.estimateBytes(p, mode) + (100L shl 20))
+                throw java.io.IOException("No hay espacio libre suficiente")
+            tmp.delete()
+            onStep(ConvertStep.CONVERT); onProgress(0f)
+            VideoConvert.convert(ctx, src, tmp, mode) { f -> onProgress(f) }
+            onStep(ConvertStep.VERIFY); onProgress(0f)
+            val main = kotlinx.coroutines.CoroutineScope(Dispatchers.Main)
+            val err = withContext(Dispatchers.IO) { VideoConvert.verify(ctx, p, tmp) { f -> main.launch { onProgress(f) } } }
+            if (err != null) throw java.io.IOException(err)
+            onStep(ConvertStep.SAVE); onProgress(1f)
+            val r = withContext(Dispatchers.IO) { save(ctx, srcFile, tmp, replace, extraTracks) }
+            FileOps.rescan(ctx, listOfNotNull(r.first, src))
+            return r
+        } catch (e: Throwable) {
+            tmp.delete()
+            throw e
+        }
+    }
+
+    /** Guarda la copia verificada: reemplazando (con respaldo) o al lado del original. */
+    fun save(ctx: Context, src: File, tmp: File, replace: Boolean, extraTracks: String?): Pair<String, BackupEntry?> {
+        val dir = src.parentFile!!
+        val modified = src.lastModified()
+        if (replace && extraTracks == null) {
+            val final = File(dir, src.nameWithoutExtension + ".mp4")
+            // Otro archivo distinto ya tiene ese nombre: no se reemplaza nada.
+            if (final.absolutePath == src.absolutePath || !final.exists()) {
+                val backup = ConvertBackup.moveIn(src) ?: throw java.io.IOException("No se pudo guardar el original en el respaldo; no se reemplazó nada")
+                if (!FileMove.move(tmp, final)) {
+                    FileMove.move(backup, src) // regresar el original
+                    throw java.io.IOException("No se pudo poner la copia en su lugar; el original se regresó")
+                }
+                final.setLastModified(modified)
+                val e = BackupEntry(backup.absolutePath, src.absolutePath, final.absolutePath, System.currentTimeMillis(), backup.length(), final.length())
+                ConvertBackup.record(ctx, e)
+                return final.absolutePath to e
+            }
+        }
+        val existing = dir.list()?.toSet().orEmpty()
+        val out = File(dir, ConvertMath.outputName(src.name, existing))
+        if (!FileMove.move(tmp, out)) throw java.io.IOException("No se pudo guardar la copia")
+        out.setLastModified(modified)
+        return out.absolutePath to null
+    }
+
+}
+
 enum class ConvertStep(val label: String) {
     READ("Leer el video"), CONVERT("Convertir"), VERIFY("Verificar la copia"), SAVE("Guardar")
 }
@@ -176,31 +252,14 @@ object ConvertJob {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private var job: Job? = null
 
-    private fun countExtra(path: String): String? {
-        val ex = android.media.MediaExtractor()
-        return try {
-            ex.setDataSource(path)
-            var audio = 0; var subs = 0
-            for (i in 0 until ex.trackCount) {
-                val m = ex.getTrackFormat(i).getString(android.media.MediaFormat.KEY_MIME).orEmpty()
-                if (m.startsWith("audio/")) audio++
-                else if (m.startsWith("text/") || m.contains("subrip") || m.contains("tx3g") || m.contains("vtt") || m.startsWith("application/x-subrip")) subs++
-            }
-            listOfNotNull(
-                if (audio > 1) "$audio audios" else null,
-                if (subs > 0) "$subs ${if (subs == 1) "subtítulo" else "subtítulos"}" else null
-            ).joinToString(" y ").ifEmpty { null }
-        } catch (e: Exception) { null } finally { ex.release() }
-    }
-
     /** Abre la pantalla de opciones para un video. */
     fun open(ctx: Context, path: String) {
-        if (running) return
+        if (running || BatchJob.running) return
         target = path; probe = null; result = null; failed = false; finalPath = null; backupEntry = null; extraTracks = null
         step = ConvertStep.READ; progress = 0f
         replace = ctx.getSharedPreferences("convertir", Context.MODE_PRIVATE).getBoolean("reemplazar", true)
         scope.launch {
-            extraTracks = withContext(Dispatchers.IO) { countExtra(path) }
+            extraTracks = withContext(Dispatchers.IO) { ConvertCore.countExtra(path) }
             val p = withContext(Dispatchers.IO) { runCatching { VideoConvert.probe(ctx, path) } }
             p.onSuccess { probe = it; mode = if (ConvertMath.alreadyEfficient(it)) ConvertMode.FIX else ConvertMode.HEVC }
             p.onFailure { failed = true; result = "No se pudo leer el video: ${it.message}" }
@@ -225,22 +284,8 @@ object ConvertJob {
         step = ConvertStep.READ; progress = 0f
         runCatching { androidx.core.content.ContextCompat.startForegroundService(app, Intent(app, ConvertService::class.java)) }
         job = scope.launch {
-            val srcFile = File(src)
-            val dir = srcFile.parentFile!!
-            val tmp = File(dir, ".convirtiendo_" + srcFile.nameWithoutExtension + ".mp4")
             try {
-                if (dir.usableSpace < ConvertMath.estimateBytes(p, mode) + (100L shl 20))
-                    throw java.io.IOException("No hay espacio libre suficiente")
-                tmp.delete()
-                step = ConvertStep.CONVERT
-                VideoConvert.convert(app, src, tmp, mode) { f -> progress = f }
-                step = ConvertStep.VERIFY; progress = 0f
-                val err = withContext(Dispatchers.IO) {
-                    VideoConvert.verify(app, p, tmp) { f -> scope.launch { progress = f } }
-                }
-                if (err != null) throw java.io.IOException(err)
-                step = ConvertStep.SAVE; progress = 1f
-                val (out, entry) = withContext(Dispatchers.IO) { save(app, srcFile, tmp) }
+                val (out, entry) = ConvertCore.process(app, src, p, mode, replace, extraTracks, { s -> step = s }, { f -> progress = f })
                 finalPath = out; backupEntry = entry
                 FileOps.rescan(app, listOfNotNull(out, src))
                 val newSize = File(out).length()
@@ -256,11 +301,9 @@ object ConvertJob {
                 }
                 onSaved?.invoke()
             } catch (e: kotlinx.coroutines.CancellationException) {
-                tmp.delete()
                 failed = true
                 result = "Cancelado. Se borró la copia; tu original no se tocó."
             } catch (e: Throwable) {
-                tmp.delete()
                 failed = true
                 result = (e.message ?: "No se pudo convertir") + "\n\nSe borró la copia; tu original no se tocó."
             } finally {
@@ -269,32 +312,6 @@ object ConvertJob {
                 ConvertService.notifyDone(app, failed, result)
             }
         }
-    }
-
-    /** Guarda la copia verificada: reemplazando (con respaldo) o al lado del original. */
-    private fun save(ctx: Context, src: File, tmp: File): Pair<String, BackupEntry?> {
-        val dir = src.parentFile!!
-        val modified = src.lastModified()
-        if (replace && extraTracks == null) {
-            val final = File(dir, src.nameWithoutExtension + ".mp4")
-            // Otro archivo distinto ya tiene ese nombre: no se reemplaza nada.
-            if (final.absolutePath == src.absolutePath || !final.exists()) {
-                val backup = ConvertBackup.moveIn(src) ?: throw java.io.IOException("No se pudo guardar el original en el respaldo; no se reemplazó nada")
-                if (!FileMove.move(tmp, final)) {
-                    FileMove.move(backup, src) // regresar el original
-                    throw java.io.IOException("No se pudo poner la copia en su lugar; el original se regresó")
-                }
-                final.setLastModified(modified)
-                val e = BackupEntry(backup.absolutePath, src.absolutePath, final.absolutePath, System.currentTimeMillis(), backup.length(), final.length())
-                ConvertBackup.record(ctx, e)
-                return final.absolutePath to e
-            }
-        }
-        val existing = dir.list()?.toSet().orEmpty()
-        val out = File(dir, ConvertMath.outputName(src.name, existing))
-        if (!FileMove.move(tmp, out)) throw java.io.IOException("No se pudo guardar la copia")
-        out.setLastModified(modified)
-        return out.absolutePath to null
     }
 
     fun restoreLast(ctx: Context): String? {
@@ -349,7 +366,7 @@ class ConvertService : Service() {
         if (wake == null) wake = (getSystemService(POWER_SERVICE) as PowerManager)
             .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "archivos:convert").apply { acquire(6 * 60 * 60_000L) }
         scope.launch {
-            while (isActive && ConvertJob.running) { show(); delay(1500) }
+            while (isActive && (ConvertJob.running || BatchJob.running)) { show(); delay(1500) }
             stopSelf()
         }
         return START_NOT_STICKY
@@ -362,11 +379,15 @@ class ConvertService : Service() {
             this, 0, Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
-        val pct = (ConvertJob.progress * 100).toInt()
+        val batch = BatchJob.running
+        val sel = if (batch) BatchJob.selected() else emptyList()
+        val cur = sel.firstOrNull { it.state == BatchState.RUNNING }
+        val fin = sel.count { it.state == BatchState.DONE || it.state == BatchState.FAILED }
+        val pct = if (batch) (((fin + (cur?.progress ?: 0f)) / sel.size.coerceAtLeast(1)) * 100).toInt() else (ConvertJob.progress * 100).toInt()
         val n: Notification = NotificationCompat.Builder(this, CHANNEL)
             .setSmallIcon(android.R.drawable.stat_sys_download)
-            .setContentTitle("Convirtiendo video · ${ConvertJob.step.label}")
-            .setContentText(ConvertJob.target?.let { File(it).name }.orEmpty())
+            .setContentTitle(if (batch) "Procesando videos · $fin de ${sel.size}" else "Convirtiendo video · ${ConvertJob.step.label}")
+            .setContentText(if (batch) cur?.let { File(it.path).name + " · " + it.step.label }.orEmpty() else ConvertJob.target?.let { File(it).name }.orEmpty())
             .setProgress(100, pct, false)
             .setOngoing(true).setOnlyAlertOnce(true)
             .setContentIntent(open)

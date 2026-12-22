@@ -68,6 +68,9 @@ object MediaUtil {
             .map { (dir, g) -> TrackGroup(dir.substringAfterLast('/'), "${g.size} canciones", g.sortedBy { it.path.lowercase() }) }
             .sortedBy { it.name.lowercase() }
 
+    /** Nombre corto (para listas). */
+    fun audioNameShort(mime: String?): String = audioName(mime).substringBefore(" (")
+
     /** Nombre fácil de un formato de audio. */
     fun audioName(mime: String?): String = when (mime) {
         null -> "formato desconocido"

@@ -554,6 +554,16 @@ private fun ListScreen(vm: BrowseViewModel, snackbar: SnackbarHostState, onMoveT
                                         if (s.path in vm.favorites) Icons.Filled.Star else Icons.Filled.StarBorder
                                     ) { menu = false; vm.toggleFavorite(s.path) }
                                 }
+                                val vids = vm.entries.filter { it.kind == FileKind.VIDEO }
+                                if (vids.isNotEmpty()) MenuItem("Procesar ${vids.size} videos (verificar, reparar, convertir)", Icons.Filled.Transform) {
+                                    menu = false
+                                    BatchJob.onChanged = { vm.load() }
+                                    BatchJob.open(ctx, when (s) {
+                                        is Screen.Folder -> "Carpeta " + File(s.path).name
+                                        is Screen.Cat -> s.folder?.let { "Carpeta " + File(it).name } ?: s.cat.label
+                                        else -> "Videos"
+                                    }, vids.map { it.path })
+                                }
                                 MenuItem("Ir al inicio", Icons.Filled.Home) { menu = false; vm.goHome() }
                             }
                         }

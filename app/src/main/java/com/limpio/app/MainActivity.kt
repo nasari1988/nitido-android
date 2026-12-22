@@ -258,6 +258,7 @@ fun ArchivosApp(
         // Pantallas completas encima de todo (incluida la barra inferior).
         if (browse.viewer != null) MediaViewer(browse)
         if (Music.showNowPlaying) NowPlayingScreen()
+        if (BatchJob.visible && Playback.video == null) BatchScreen(onBackups = { tab = 2; tool = "backup" })
         if (ConvertJob.target != null && Playback.video == null) ConvertScreen(
             onPlay = { Playback.playVideo(listOf(it), 0) },
             onBackups = { tab = 2; tool = "backup" }
