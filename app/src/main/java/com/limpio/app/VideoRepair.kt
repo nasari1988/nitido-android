@@ -92,30 +92,35 @@ object VideoRepair {
     }
 
     /**
-     * Repara en el lugar: escribe una copia junto al original, comprueba que dure lo mismo y que
-     * ahora tenga índice, y solo entonces reemplaza el original (conserva nombre y fecha).
+     * Repara SIN tocar el original: escribe "nombre (reparado).mp4" junto a él. Solo se conserva la copia
+     * si pesa casi lo mismo que el original y dura lo mismo; si no, se borra la copia.
+     * Devuelve la ruta de la copia, o lanza el motivo del fallo.
      */
-    fun repairInPlace(path: String, progress: (Float) -> Unit): String? {
+    fun repairCopy(path: String, progress: (Float) -> Unit): Result<String> {
         val src = File(path)
-        val dir = src.parentFile ?: return "Carpeta no válida"
-        if (dir.usableSpace < src.length() + (50L shl 20)) return "No hay espacio libre suficiente (se necesita ${src.length() shr 20} MB)"
-        val tmp = File(dir, ".reparando_" + src.nameWithoutExtension + ".mp4")
+        val dir = src.parentFile ?: return Result.failure(Exception("Carpeta no válida"))
+        if (dir.usableSpace < src.length() + (50L shl 20))
+            return Result.failure(Exception("No hay espacio libre suficiente (se necesitan ${src.length() shr 20} MB)"))
+        var out = File(dir, src.nameWithoutExtension + " (reparado).mp4")
+        var n = 2
+        while (out.exists()) out = File(dir, src.nameWithoutExtension + " (reparado $n).mp4").also { n++ }
+        val tmp = File(dir, ".reparando_" + out.name)
         tmp.delete()
         val err = remux(path, tmp, progress)
-        if (err != null) { tmp.delete(); return err }
+        if (err != null) { tmp.delete(); return Result.failure(Exception(err)) }
         val before = durationMs(path)
         val after = durationMs(tmp.absolutePath)
-        if (after <= 0 || (before > 0 && kotlin.math.abs(after - before) > maxOf(2000L, before / 50))) {
+        // La copia debe traer prácticamente todos los datos: si pesa mucho menos, quedó incompleta.
+        val ratio = tmp.length().toDouble() / src.length().coerceAtLeast(1)
+        val badDur = after <= 0 || (before > 0 && kotlin.math.abs(after - before) > maxOf(2000L, before / 50))
+        if (ratio < 0.95 || badDur) {
             tmp.delete()
-            return "La copia no quedó bien (duración ${after / 1000} s); el original no se tocó"
+            return Result.failure(Exception(
+                "La copia quedó incompleta (${(ratio * 100).toInt()} % de los datos, ${after / 1000} s). El original no se tocó."
+            ))
         }
-        val modified = src.lastModified()
-        val backup = File(dir, ".original_" + src.name)
-        if (!src.renameTo(backup)) { tmp.delete(); return "No se pudo reemplazar el original" }
-        val target = File(dir, src.nameWithoutExtension + "." + src.extension)
-        if (!tmp.renameTo(target)) { backup.renameTo(src); tmp.delete(); return "No se pudo reemplazar el original" }
-        target.setLastModified(modified)
-        backup.delete()
-        return null
+        if (!tmp.renameTo(out)) { tmp.delete(); return Result.failure(Exception("No se pudo guardar la copia")) }
+        out.setLastModified(src.lastModified())
+        return Result.success(out.absolutePath)
     }
 }

@@ -204,6 +204,7 @@ fun VideoPlayerScreen(req: VideoRequest, onClose: () -> Unit) {
     var askRepair by remember { mutableStateOf(false) }
     var repairDismissed by remember { mutableStateOf<String?>(null) }
     var repairError by remember { mutableStateOf<String?>(null) }
+    var repairDone by remember { mutableStateOf<String?>(null) }
     val scope = androidx.compose.runtime.rememberCoroutineScope()
     var seeking by remember { mutableStateOf<Float?>(null) }
     var controls by remember { mutableStateOf(true) }
@@ -393,23 +394,16 @@ fun VideoPlayerScreen(req: VideoRequest, onClose: () -> Unit) {
     }
     fun startRepair() {
         val target = path
-        val idx = index
-        val pos = player.currentPosition
         repairing = 0f
         scope.launch {
-            val err = withContext(Dispatchers.IO) {
-                VideoRepair.repairInPlace(target) { p -> scope.launch { repairing = p } }
+            val r = withContext(Dispatchers.IO) {
+                VideoRepair.repairCopy(target) { p -> scope.launch { repairing = p } }
             }
             repairing = null
-            if (err != null) { repairError = err; return@launch }
-            // Recargar el mismo video, ya con índice, en el mismo punto.
-            if (list.getOrNull(idx) == target && idx < player.mediaItemCount) {
-                val item = withContext(Dispatchers.IO) { videoItem(target) }
-                player.replaceMediaItem(idx, item)
-                player.seekTo(idx, pos)
-                player.play()
+            r.onFailure { repairError = it.message ?: "No se pudo reparar" }
+            r.onSuccess { copy ->
+                repairDone = copy
             }
-            flash("Video reparado: ya puedes adelantar")
         }
     }
     LaunchedEffect(countdown) {
@@ -516,7 +510,7 @@ fun VideoPlayerScreen(req: VideoRequest, onClose: () -> Unit) {
                 Spacer(Modifier.height(10.dp))
                 androidx.compose.material3.LinearProgressIndicator(progress = { p }, modifier = Modifier.width(220.dp))
                 Spacer(Modifier.height(6.dp))
-                Text("Sigue viéndolo mientras tanto", color = Color(0xAAFFFFFF), style = MaterialTheme.typography.labelSmall)
+                Text("Tu original no se toca", color = Color(0xAAFFFFFF), style = MaterialTheme.typography.labelSmall)
             }
         }
         repairError?.let { e ->
@@ -527,14 +521,26 @@ fun VideoPlayerScreen(req: VideoRequest, onClose: () -> Unit) {
                 confirmButton = { TextButton(onClick = { repairError = null }) { Text("Entendido") } }
             )
         }
+        repairDone?.let { copy ->
+            androidx.compose.material3.AlertDialog(
+                onDismissRequest = { repairDone = null },
+                title = { Text("Copia reparada lista") },
+                text = {
+                    Text(
+                        "Se guardó como \"${File(copy).name}\" en la misma carpeta. Tu original no se tocó. " +
+                            "Revisa la copia y, si está bien, borra el original tú mismo."
+                    )
+                },
+                confirmButton = { TextButton(onClick = { repairDone = null }) { Text("Entendido") } }
+            )
+        }
         if (askRepair) androidx.compose.material3.AlertDialog(
             onDismissRequest = { askRepair = false },
             title = { Text("¿Reparar este video?") },
             text = {
                 Text(
-                    "Se reacomoda el archivo para crearle su índice, sin volver a codificarlo: misma calidad. " +
-                        "Tarda alrededor de un minuto por GB y necesita espacio libre igual a su tamaño mientras trabaja. " +
-                        "El original se reemplaza solo si la copia queda bien."
+                    "Se crea una COPIA con índice, sin volver a codificar: misma calidad. Tu original no se toca ni se borra. " +
+                        "Tarda alrededor de un minuto por GB y necesita espacio libre igual a su tamaño."
                 )
             },
             confirmButton = { TextButton(onClick = { askRepair = false; startRepair() }) { Text("Reparar") } },
