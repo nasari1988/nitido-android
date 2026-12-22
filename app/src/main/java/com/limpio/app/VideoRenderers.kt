@@ -21,7 +21,11 @@ import androidx.media3.exoplayer.video.VideoRendererEventListener
  */
 @OptIn(UnstableApi::class)
 class FreshVideoRenderersFactory(context: Context) : DefaultRenderersFactory(context) {
-    init { setEnableDecoderFallback(true) }
+    init {
+        setEnableDecoderFallback(true)
+        // Primero los decodificadores del teléfono; FFmpeg solo para lo que el teléfono no trae.
+        setExtensionRendererMode(EXTENSION_RENDERER_MODE_ON)
+    }
 
     override fun buildVideoRenderers(
         context: Context,

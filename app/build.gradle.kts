@@ -9,6 +9,8 @@ android {
     compileSdk = 35
 
     defaultConfig {
+        // Solo 64 bits (el teléfono es arm64): la app pesa menos con FFmpeg.
+        ndk { abiFilters += listOf("arm64-v8a") }
         applicationId = "com.limpio.app"
         minSdk = 26
         targetSdk = 35
@@ -72,6 +74,11 @@ dependencies {
     implementation("androidx.media3:media3-exoplayer:1.6.1")
     implementation("androidx.media3:media3-session:1.6.1")
     implementation("androidx.media3:media3-ui:1.6.1")
+    // FFmpeg: audio que el teléfono no trae (AC-3, E-AC-3, DTS, TrueHD…). Misma versión que media3.
+    implementation("org.jellyfin.media3:media3-ffmpeg-decoder:1.6.1+2")
+    implementation("androidx.media3:media3-transformer:1.6.1")
+    implementation("androidx.media3:media3-effect:1.6.1")
+    implementation("androidx.media3:media3-common:1.6.1")
     implementation("com.google.guava:guava:33.3.1-android")
     implementation("androidx.biometric:biometric:1.1.0")
     implementation("org.nanohttpd:nanohttpd:2.3.1")

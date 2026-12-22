@@ -202,6 +202,9 @@ fun VideoPlayerScreen(req: VideoRequest, onClose: () -> Unit) {
     var knownDur by remember { mutableLongStateOf(0L) }
     var askRepair by remember { mutableStateOf(false) }
     var repairDismissed by remember { mutableStateOf<String?>(null) }
+    // Respaldo si el audio atora el video: se reproduce sin sonido y se dice por qué.
+    var mutedFor by remember { mutableStateOf<String?>(null) }
+    var audioNote by remember { mutableStateOf<String?>(null) }
     val scope = androidx.compose.runtime.rememberCoroutineScope()
     var seeking by remember { mutableStateOf<Float?>(null) }
     var controls by remember { mutableStateOf(true) }
@@ -308,6 +311,12 @@ fun VideoPlayerScreen(req: VideoRequest, onClose: () -> Unit) {
             override fun onRenderedFirstFrame() { frameShownAt = System.currentTimeMillis() }
             override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
                 itemStartedAt = System.currentTimeMillis()
+                // El siguiente video vuelve a intentar con sonido.
+                if (mutedFor != null) {
+                    mutedFor = null
+                    player.trackSelectionParameters = player.trackSelectionParameters.buildUpon()
+                        .setTrackTypeDisabled(C.TRACK_TYPE_AUDIO, false).build()
+                }
                 frameShownAt = 0L
                 // El índice de la pantalla sigue al reproductor (siguiente automático, gestos, etc.).
                 val i = player.currentMediaItemIndex
@@ -354,10 +363,27 @@ fun VideoPlayerScreen(req: VideoRequest, onClose: () -> Unit) {
     // Reloj: posición, guardado periódico y ocultar controles solos.
     LaunchedEffect(Unit) {
         var lastSave = 0L
+        var lastPos = -1L
+        var stuckSince = 0L
         while (true) {
             position = player.currentPosition
             duration = if (player.duration > 0) player.duration else knownDur
             seekable = player.playbackState != Player.STATE_READY || player.isCurrentMediaItemSeekable
+            // ¿Dice que reproduce pero no avanza? Casi siempre es un audio que no se puede decodificar.
+            val cur = list.getOrNull(player.currentMediaItemIndex)
+            if (player.playWhenReady && player.playbackState == Player.STATE_READY && position == lastPos && cur != null && mutedFor != cur) {
+                if (stuckSince == 0L) stuckSince = System.currentTimeMillis()
+                else if (System.currentTimeMillis() - stuckSince > 3000 && player.currentTracks.containsType(C.TRACK_TYPE_AUDIO)) {
+                    val fmt = player.currentTracks.groups.firstOrNull { it.type == C.TRACK_TYPE_AUDIO }?.getTrackFormat(0)
+                    mutedFor = cur
+                    player.trackSelectionParameters = player.trackSelectionParameters.buildUpon()
+                        .setTrackTypeDisabled(C.TRACK_TYPE_AUDIO, true).build()
+                    audioNote = "El audio de este video (${MediaUtil.audioName(fmt?.sampleMimeType)}) no se pudo reproducir. Se reproduce sin sonido. " +
+                        "Puedes convertirlo para que suene en todos lados."
+                    stuckSince = 0L
+                }
+            } else stuckSince = 0L
+            lastPos = position
             val now = System.currentTimeMillis()
             if (now - lastSave > 5000) { saveNow(); lastSave = now }
             if (hint != null && now - hintAt > 900) hint = null
@@ -498,6 +524,14 @@ fun VideoPlayerScreen(req: VideoRequest, onClose: () -> Unit) {
             dismissButton = { TextButton(onClick = { askRepair = false }) { Text("Ahora no") } }
         )
 
+        audioNote?.let { n ->
+            androidx.compose.material3.AlertDialog(
+                onDismissRequest = { audioNote = null },
+                title = { Text("Sin sonido") },
+                text = { Text(n) },
+                confirmButton = { TextButton(onClick = { audioNote = null }) { Text("Entendido") } }
+            )
+        }
         countdown?.let { c ->
             val n = nextIndex?.let { list.getOrNull(it) }
             if (n != null && !inPip) {

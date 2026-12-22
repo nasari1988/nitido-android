@@ -80,6 +80,7 @@ data class TestResult(val name: String, val status: TestStatus, val detail: Stri
  * Autoprueba en el teléfono. Trabaja SOLO en una carpeta temporal propia
  * (Download/ArchivosAutoprueba) que se borra al final. De tus archivos solo lee.
  */
+@androidx.annotation.OptIn(markerClass = [androidx.media3.common.util.UnstableApi::class])
 class SelfTestViewModel(app: Application) : AndroidViewModel(app) {
     var running by mutableStateOf(false)
         private set
@@ -92,7 +93,7 @@ class SelfTestViewModel(app: Application) : AndroidViewModel(app) {
 
     private val ctx: Context get() = getApplication()
     private val sandbox = File(Protection.rootPath, "Download/ArchivosAutoprueba")
-    val total = 37
+    val total = 38
 
     fun run() {
         if (running) return
@@ -487,6 +488,18 @@ class SelfTestViewModel(app: Application) : AndroidViewModel(app) {
                     check.dataBytes == info.dataBytes && kotlin.math.abs(androidDur - info.durationMs) <= maxOf(1500L, info.durationMs / 100),
                 "${frag.size} videos sin índice. Copia de prueba de \"${e.name}\": ${info.samples} cuadros completos, ${androidDur / 1000} s",
                 r.exceptionOrNull()?.message ?: "La copia no coincide: ${check?.samples} de ${info.samples} cuadros, ${androidDur / 1000} s"
+            )
+        }
+
+        test("Decodificador FFmpeg (audio Dolby, DTS…)") {
+            val ok = runCatching { androidx.media3.decoder.ffmpeg.FfmpegLibrary.isAvailable() }.getOrDefault(false)
+            if (!ok) return@test fail("FFmpeg no cargó en este teléfono")
+            val fmts = listOf("audio/ac3" to "AC-3", "audio/eac3" to "E-AC-3", "audio/vnd.dts" to "DTS", "audio/true-hd" to "TrueHD", "audio/flac" to "FLAC")
+            val yes = fmts.filter { androidx.media3.decoder.ffmpeg.FfmpegLibrary.supportsFormat(it.first) }.map { it.second }
+            check(
+                "AC-3" in yes && "E-AC-3" in yes,
+                "FFmpeg ${androidx.media3.decoder.ffmpeg.FfmpegLibrary.getVersion()} listo: ${yes.joinToString()}",
+                "FFmpeg cargó pero no decodifica Dolby (${yes.joinToString()})"
             )
         }
 

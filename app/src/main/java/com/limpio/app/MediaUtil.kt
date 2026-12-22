@@ -67,4 +67,20 @@ object MediaUtil {
         tracks.groupBy { it.folder }.entries
             .map { (dir, g) -> TrackGroup(dir.substringAfterLast('/'), "${g.size} canciones", g.sortedBy { it.path.lowercase() }) }
             .sortedBy { it.name.lowercase() }
+
+    /** Nombre fácil de un formato de audio. */
+    fun audioName(mime: String?): String = when (mime) {
+        null -> "formato desconocido"
+        "audio/ac3" -> "AC-3 (Dolby Digital)"
+        "audio/eac3", "audio/eac3-joc" -> "E-AC-3 (Dolby Digital Plus)"
+        "audio/true-hd" -> "Dolby TrueHD"
+        "audio/vnd.dts", "audio/vnd.dts.hd", "audio/vnd.dts.uhd;profile=p2" -> "DTS"
+        "audio/mp4a-latm" -> "AAC"
+        "audio/mpeg" -> "MP3"
+        "audio/opus" -> "Opus"
+        "audio/vorbis" -> "Vorbis"
+        "audio/flac" -> "FLAC"
+        "audio/raw" -> "PCM"
+        else -> mime.removePrefix("audio/").uppercase()
+    }
 }
