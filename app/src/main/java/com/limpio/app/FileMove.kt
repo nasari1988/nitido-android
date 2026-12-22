@@ -19,6 +19,9 @@ object FileMove {
         }
     }
 
+    /** "video.MP4" y "video.mp4" son el mismo archivo en el almacenamiento de Android. */
+    fun same(a: File, b: File) = a.absolutePath.equals(b.absolutePath, ignoreCase = true)
+
     /** Copia completa o nada: si falla a medias, borra lo copiado. */
     fun copy(from: File, to: File): Boolean {
         if (to.exists()) return false

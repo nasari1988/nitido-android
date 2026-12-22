@@ -418,10 +418,11 @@ object VideoConvert {
 
     // ---------------------------------------------------------------- verificación
 
-    fun verify(ctx: Context, src: VideoProbe, dst: File, onProgress: (Float) -> Unit = {}): String? {
+    /** [exact]: no se acepta ni un cuadro de diferencia. */
+    fun verify(ctx: Context, src: VideoProbe, dst: File, exact: Boolean = false, onProgress: (Float) -> Unit = {}): String? {
         if (!dst.isFile || dst.length() <= 0) return "No se creó el archivo convertido."
         return try {
-            verifyContents(src, dst, onProgress)
+            verifyContents(src, dst, exact, onProgress)
         } catch (e: IOException) {
             "No se pudo leer el video convertido."
         } catch (e: RuntimeException) {
@@ -429,7 +430,7 @@ object VideoConvert {
         }
     }
 
-    private fun verifyContents(src: VideoProbe, dst: File, onProgress: (Float) -> Unit): String? {
+    private fun verifyContents(src: VideoProbe, dst: File, exact: Boolean, onProgress: (Float) -> Unit): String? {
         val out = tracks(dst.absolutePath)
         if (src.videoMime != null && out.video < 0) return "Falta la pista de video."
         if (src.audioMime != null && out.audio < 0) return "Falta la pista de audio."
@@ -466,7 +467,7 @@ object VideoConvert {
             val frames = countSamples(dst.absolutePath, durationMs) { onProgress(it * share) }
             val original = if (src.fragmented) src.videoSamples
             else countSamples(src.path, src.durationMs) { onProgress(0.5f + it * 0.5f) }
-            if (abs(frames - original) > original / 100 + 2) {
+            if (abs(frames - original) > if (exact) 0 else original / 100 + 2) {
                 return "$FRAMES_LOST ($frames de $original)."
             }
         }

@@ -307,12 +307,13 @@ fun BackupScreen(onExit: () -> Unit) {
             }
             item {
                 Row(Modifier.fillMaxWidth().glass(RoundedCornerShape(20.dp)).padding(horizontal = 16.dp, vertical = 10.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Text("${ConvertBackup.entries.size} videos · ${formatSize(ctx, ConvertBackup.entries.sumOf { File(it.backup).length() })}",
+                    Text("${ConvertBackup.entries.size} videos · ${formatSize(ctx, ConvertBackup.entries.sumOf { it.originalSize })}",
                         fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
                     if (ConvertBackup.entries.isNotEmpty()) Button(onClick = { confirmAll = true },
                         colors = androidx.compose.material3.ButtonDefaults.buttonColors(containerColor = CRed, contentColor = Color.White)) { Text("Vaciar ahora") }
                 }
             }
+            item { TidyCard() }
             if (ConvertBackup.entries.isEmpty()) item {
                 Text("No hay originales guardados.", color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(8.dp))
             }

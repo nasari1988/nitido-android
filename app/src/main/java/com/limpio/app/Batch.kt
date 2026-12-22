@@ -142,7 +142,7 @@ object BatchJob {
     private var job: Job? = null
 
     fun open(ctx: Context, label: String, videos: List<String>) {
-        if (running || ConvertJob.running) return
+        if (running || ConvertJob.running || TidyJob.running) return
         val app = ctx.applicationContext
         visible = true; title = label; phase = Phase.ANALYZE; items = emptyList()
         analyzed = 0; total = videos.size; pausedReason = null; pauseRequested = false
@@ -250,6 +250,8 @@ object BatchJob {
     }
 
     fun done() = items.count { it.state == BatchState.DONE }
+    /** Copias que quedaron junto al original en lugar de reemplazarlo. */
+    fun beside() = items.count { it.state == BatchState.DONE && it.message.contains("copia aparte") }
     fun failed() = items.count { it.state == BatchState.FAILED }
     fun saved() = items.filter { it.state == BatchState.DONE && it.probe != null }.sumOf { (it.probe!!.sizeBytes - it.newSize).coerceAtLeast(0) }
 
@@ -515,6 +517,10 @@ private fun Summary(onBackups: () -> Unit) {
                 failedItems.forEach { f -> Text("${File(f.path).name} · ${f.message}", style = MaterialTheme.typography.bodySmall) }
                 TextButton(onClick = { BatchJob.start(ctx, retryFailed = true) }) { Text("Reintentar los que fallaron") }
             }
+        }
+        if (BatchJob.beside() > 0) item {
+            Text("${BatchJob.beside()} copias quedaron junto a su original (tienen varios audios o subtítulos, o el nombre ya estaba ocupado).",
+                color = BOrange, fontWeight = FontWeight.SemiBold, style = MaterialTheme.typography.bodySmall)
         }
         item {
             Text("Los originales reemplazados están en Respaldo de conversiones 7 días; luego se borran solos. Si ya revisaste los videos, puedes vaciarlo antes.",

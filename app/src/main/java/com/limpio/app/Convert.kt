@@ -112,8 +112,8 @@ object ConvertBackup {
         val conv = File(e.converted)
         val b = File(e.backup)
         if (!b.exists()) return "El respaldo ya no existe"
-        if (orig.exists() && orig.absolutePath != conv.absolutePath) return "Ya hay otro archivo con ese nombre"
-        if (conv.exists() && conv.absolutePath == orig.absolutePath) {
+        if (orig.exists() && !FileMove.same(orig, conv)) return "Ya hay otro archivo con ese nombre"
+        if (conv.exists() && FileMove.same(conv, orig)) {
             val existing = conv.parentFile?.list()?.toSet().orEmpty()
             val newConv = File(conv.parentFile, ConvertMath.outputName(conv.name, existing))
             if (!FileMove.move(conv, newConv)) return "No se pudo apartar la versión convertida"
@@ -212,7 +212,7 @@ object ConvertCore {
         if (replace && extraTracks == null) {
             val final = File(dir, src.nameWithoutExtension + ".mp4")
             // Otro archivo distinto ya tiene ese nombre: no se reemplaza nada.
-            if (final.absolutePath == src.absolutePath || !final.exists()) {
+            if (FileMove.same(final, src) || !final.exists()) {
                 val e = ConvertBackup.moveIn(ctx, src, final, tmp.length()) ?: throw java.io.IOException("No se pudo guardar el original en el respaldo; no se reemplazó nada")
                 if (!FileMove.move(tmp, final)) {
                     if (!FileMove.move(File(e.backup), src)) throw java.io.IOException("No se pudo poner la copia en su lugar; el original está en Respaldo de conversiones")
@@ -269,7 +269,7 @@ object ConvertJob {
 
     /** Abre la pantalla de opciones para un video. */
     fun open(ctx: Context, path: String) {
-        if (running || BatchJob.running) return
+        if (running || BatchJob.running || TidyJob.running) return
         target = path; probe = null; result = null; failed = false; finalPath = null; backupEntry = null; extraTracks = null
         step = ConvertStep.READ; progress = 0f
         replace = ctx.getSharedPreferences("convertir", Context.MODE_PRIVATE).getBoolean("reemplazar", true)
@@ -385,7 +385,7 @@ class ConvertService : Service() {
         if (wake == null) wake = (getSystemService(POWER_SERVICE) as PowerManager)
             .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "archivos:convert").apply { acquire(6 * 60 * 60_000L) }
         scope.launch {
-            while (isActive && (ConvertJob.running || BatchJob.running)) { show(); delay(1500) }
+            while (isActive && (ConvertJob.running || BatchJob.running || TidyJob.running)) { show(); delay(1500) }
             stopSelf()
         }
         return START_NOT_STICKY
@@ -396,7 +396,10 @@ class ConvertService : Service() {
         if (BatchJob.running) {
             BatchJob.timeLimit()
             notifyDone(this, true, BatchJob.pausedReason, title = "Lote en pausa")
-        } else ConvertJob.cancel()
+        } else {
+            ConvertJob.cancel()
+            TidyJob.cancel()
+        }
         stopSelf()
     }
 
@@ -411,10 +414,10 @@ class ConvertService : Service() {
         val sel = if (batch) BatchJob.selected() else emptyList()
         val cur = sel.firstOrNull { it.state == BatchState.RUNNING }
         val fin = sel.count { it.state == BatchState.DONE || it.state == BatchState.FAILED }
-        val pct = if (batch) (((fin + (cur?.progress ?: 0f)) / sel.size.coerceAtLeast(1)) * 100).toInt() else (ConvertJob.progress * 100).toInt()
+        val pct = if (batch) (((fin + (cur?.progress ?: 0f)) / sel.size.coerceAtLeast(1)) * 100).toInt() else if (TidyJob.running) TidyJob.done * 100 / TidyJob.total.coerceAtLeast(1) else (ConvertJob.progress * 100).toInt()
         val n: Notification = NotificationCompat.Builder(this, CHANNEL)
             .setSmallIcon(android.R.drawable.stat_sys_download)
-            .setContentTitle(if (batch) "Procesando videos · $fin de ${sel.size}" else "Convirtiendo video · ${ConvertJob.step.label}")
+            .setContentTitle(if (batch) "Procesando videos · $fin de ${sel.size}" else if (TidyJob.running) "Ordenando copias · ${TidyJob.done} de ${TidyJob.total}" else "Convirtiendo video · ${ConvertJob.step.label}")
             .setContentText(if (batch) cur?.let { File(it.path).name + " · " + it.step.label }.orEmpty() else ConvertJob.target?.let { File(it).name }.orEmpty())
             .setProgress(100, pct, false)
             .setOngoing(true).setOnlyAlertOnce(true)
