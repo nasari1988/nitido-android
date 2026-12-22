@@ -17,10 +17,22 @@ jobs:
           distribution: temurin
           java-version: 17
       - uses: gradle/actions/setup-gradle@v4
-      # Misma llave de firma en todas las compilaciones, para que las
+      # Lo seguro: la llave en Secrets (LIMPIO_KEYSTORE_B64 = archivo .jks en base64).
+      - name: Llave desde Secrets
+        id: secreta
+        env:
+          LLAVE: ${{ secrets.LIMPIO_KEYSTORE_B64 }}
+        run: |
+          if [ -n "$LLAVE" ]; then
+            mkdir -p ~/limpio-keystore
+            echo "$LLAVE" | base64 -d > ~/limpio-keystore/limpio.jks
+            echo "lista=true" >> "$GITHUB_OUTPUT"
+          fi
+      # Mientras no exista ese secreto: misma llave de firma en todas las compilaciones, para que las
       # actualizaciones se instalen encima sin desinstalar. Vive en la caché
       # de main (la mantiene viva "Mantener llave de Archivos").
       - uses: actions/cache/restore@v4
+        if: steps.secreta.outputs.lista != 'true'
         with:
           path: ~/limpio-keystore/limpio.jks
           key: limpio-keystore-v2
@@ -43,4 +55,4 @@ jobs:
           gh release create "archivos-v${{ github.run_number }}" Archivos.apk \
             --target "$GITHUB_SHA" \
             --title "Archivos v${{ github.run_number }}" \
-            --notes "APK de Archivos (antes Limpio) compilado desde la rama limpio." --prerelease
+            --notes "APK de Archivos (antes Limpio) compilado desde la rama ${{ github.ref_name }}." --prerelease

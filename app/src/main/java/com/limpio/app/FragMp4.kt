@@ -19,7 +19,9 @@ object FragMp4 {
         val tracks: Int,
         val samples: Long,
         val durationMs: Long,
-        val dataBytes: Long
+        val dataBytes: Long,
+        /** Cuadros de la primera pista de video, contados en el índice (0 = no hay video). */
+        val videoSamples: Long = 0
     )
 
     fun probe(file: File): Info = guard { RandomAccessFile(file, "r").use { parse(it).info() } }
@@ -173,6 +175,8 @@ object FragMp4 {
         var next = 0L // tiempo de decodificación siguiente
         var total = 0L // suma de duraciones
         var trex: IntArray? = null // descripción, duración, tamaño, flags
+        val isVideo = trak.child("mdia")?.child("hdlr")?.raw()
+            ?.let { it.size >= 20 && String(it, 16, 4, Charsets.ISO_8859_1) == "vide" } == true
 
         fun sample(size: Int, dur: Long, cto: Int, key: Boolean) {
             if (sizes.n >= MAX_SAMPLES) bad("demasiadas muestras")
@@ -218,7 +222,8 @@ object FragMp4 {
                 for (i in 0 until t.sizes.n) bytes += t.sizes[i]
                 ms = maxOf(ms, scale(t.total, 1000, t.timescale))
             }
-            return Info(fragmented, tracks.size, n, ms, bytes)
+            val video = tracks.firstOrNull { it.isVideo }?.sizes?.n?.toLong() ?: 0L
+            return Info(fragmented, tracks.size, n, ms, bytes, video)
         }
     }
 

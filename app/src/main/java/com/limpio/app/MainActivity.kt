@@ -78,6 +78,7 @@ class MainActivity : FragmentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
+        if (savedInstanceState == null) Vault.clearTemps(this)
         Appearance.load(this)
         setContent {
             setSingletonImageLoaderFactory { ctx ->
@@ -102,7 +103,10 @@ class MainActivity : FragmentActivity() {
     override fun onStop() {
         super.onStop()
         // La carpeta segura se bloquea al salir de la app.
-        if (!isChangingConfigurations) Vault.lock()
+        if (!isChangingConfigurations) {
+            browse.closeVaultViewer()
+            Vault.lock(this)
+        }
     }
 
     override fun onResume() {
@@ -195,6 +199,15 @@ fun ArchivosApp(
         PlayPrefs.load(ctx); Playlists.load(ctx); Music.connect(ctx)
         // Los originales guardados más de 7 días se borran solos.
         kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { ConvertBackup.load(ctx); ConvertBackup.purge(ctx) }
+    }
+    // Con la carpeta segura abierta: sin capturas ni vista previa en Recientes. Al cerrarse, se cierra el visor.
+    LaunchedEffect(Vault.unlocked) {
+        val window = ctx.findActivity()?.window
+        if (Vault.unlocked) window?.addFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE)
+        else {
+            browse.closeVaultViewer()
+            window?.clearFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE)
+        }
     }
     var tab by rememberSaveable { mutableIntStateOf(0) }
     var tool by rememberSaveable { mutableStateOf<String?>(null) }

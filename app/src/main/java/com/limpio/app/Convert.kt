@@ -58,7 +58,13 @@ object ConvertBackup {
 
     private fun index(ctx: Context) = File(ctx.filesDir, "respaldo_conversiones.json")
 
+    private var loaded = false
+
+    /** Se lee una vez; después manda la memoria (releer a media conversión perdería el registro en curso). */
+    @Synchronized
     fun load(ctx: Context) {
+        if (loaded) return
+        loaded = true
         entries = try {
             val a = JSONArray(index(ctx).takeIf { it.exists() }?.readText() ?: "[]")
             (0 until a.length()).map { i ->
@@ -68,7 +74,7 @@ object ConvertBackup {
         } catch (e: Exception) { emptyList() }
     }
 
-    private fun save(ctx: Context) {
+    private fun save(ctx: Context): Boolean {
         val a = JSONArray()
         entries.forEach { e ->
             a.put(JSONObject().put("b", e.backup).put("o", e.original).put("c", e.converted).put("t", e.savedAt)
@@ -76,21 +82,28 @@ object ConvertBackup {
         }
         val tmp = File(index(ctx).absolutePath + ".tmp")
         tmp.writeText(a.toString())
-        tmp.renameTo(index(ctx))
+        return tmp.renameTo(index(ctx))
     }
 
-    /** Mueve el original al respaldo. Devuelve la ruta del respaldo, o null si no se pudo. */
-    fun moveIn(original: File): File? {
-        val d = dir()
-        var t = File(d, original.name)
-        var n = 2
-        while (t.exists()) t = File(d, "${original.nameWithoutExtension} ($n).${original.extension}").also { n++ }
-        return if (FileMove.move(original, t)) t else null
+    /**
+     * Mueve el original al respaldo. Se registra ANTES de moverlo: si la app se cierra a la mitad,
+     * el original siempre aparece en su carpeta o en Respaldo. Devuelve null si no se pudo.
+     */
+    fun moveIn(ctx: Context, original: File, converted: File, convertedSize: Long): BackupEntry? {
+        load(ctx)
+        val t = FileMove.uniqueTarget(dir(), original.name)
+        val e = BackupEntry(t.absolutePath, original.absolutePath, converted.absolutePath, System.currentTimeMillis(), original.length(), convertedSize)
+        // El candado cubre solo el registro: mover desde una SD puede tardar minutos.
+        val saved = synchronized(this) { entries = entries + e; runCatching { save(ctx) }.getOrDefault(false) }
+        if (saved && FileMove.move(original, t)) return e
+        forget(ctx, e)
+        return null
     }
 
-    fun record(ctx: Context, e: BackupEntry) {
-        entries = entries + e
-        save(ctx)
+    @Synchronized
+    fun forget(ctx: Context, e: BackupEntry) {
+        entries = entries - e
+        runCatching { save(ctx) }
     }
 
     /** Regresa el original a su lugar; la versión convertida queda como "(convertido)". */
@@ -106,38 +119,21 @@ object ConvertBackup {
             if (!FileMove.move(conv, newConv)) return "No se pudo apartar la versión convertida"
         }
         if (!FileMove.move(b, orig)) return "No se pudo regresar el original"
-        entries = entries - e
-        save(ctx)
+        forget(ctx, e)
         FileOps.rescan(ctx, listOf(orig.absolutePath))
         return null
     }
 
     /** Borra para siempre: los vencidos (o todos si [all]). Devuelve bytes liberados. */
+    @Synchronized
     fun purge(ctx: Context, all: Boolean = false): Long {
         val now = System.currentTimeMillis()
         val gone = entries.filter { all || it.expiresAt() <= now }
         var freed = 0L
         gone.forEach { e -> File(e.backup).let { freed += it.length(); it.delete() } }
         entries = entries - gone.toSet()
-        save(ctx)
+        runCatching { save(ctx) }
         return freed
-    }
-
-    fun delete(ctx: Context, e: BackupEntry) {
-        File(e.backup).delete()
-        entries = entries - e
-        save(ctx)
-    }
-}
-
-/** Mover archivos con respaldo de copia (cuando renombrar no se puede). */
-object FileMove {
-    fun move(from: File, to: File): Boolean {
-        if (from.renameTo(to)) return true
-        return try {
-            from.copyTo(to, overwrite = false)
-            if (to.length() == from.length()) { from.delete(); true } else { to.delete(); false }
-        } catch (e: Exception) { to.delete(); false }
     }
 }
 
@@ -180,7 +176,8 @@ object ConvertCore {
             val err = withContext(Dispatchers.IO) { VideoConvert.verify(ctx, p, tmp) { f -> main.launch { onProgress(f) } } }
             if (err != null) throw java.io.IOException(err)
             onStep(ConvertStep.SAVE); onProgress(1f)
-            val r = withContext(Dispatchers.IO) { save(ctx, srcFile, tmp, replace, extraTracks) }
+            // Guardar no se interrumpe: cancelar aquí dejaría el reemplazo hecho y diría "no se tocó".
+            val r = withContext(Dispatchers.IO + kotlinx.coroutines.NonCancellable) { save(ctx, srcFile, tmp, replace, extraTracks) }
             FileOps.rescan(ctx, listOfNotNull(r.first, src))
             return r
         } catch (e: Throwable) {
@@ -197,14 +194,13 @@ object ConvertCore {
             val final = File(dir, src.nameWithoutExtension + ".mp4")
             // Otro archivo distinto ya tiene ese nombre: no se reemplaza nada.
             if (final.absolutePath == src.absolutePath || !final.exists()) {
-                val backup = ConvertBackup.moveIn(src) ?: throw java.io.IOException("No se pudo guardar el original en el respaldo; no se reemplazó nada")
+                val e = ConvertBackup.moveIn(ctx, src, final, tmp.length()) ?: throw java.io.IOException("No se pudo guardar el original en el respaldo; no se reemplazó nada")
                 if (!FileMove.move(tmp, final)) {
-                    FileMove.move(backup, src) // regresar el original
+                    if (!FileMove.move(File(e.backup), src)) throw java.io.IOException("No se pudo poner la copia en su lugar; el original está en Respaldo de conversiones")
+                    ConvertBackup.forget(ctx, e)
                     throw java.io.IOException("No se pudo poner la copia en su lugar; el original se regresó")
                 }
                 final.setLastModified(modified)
-                val e = BackupEntry(backup.absolutePath, src.absolutePath, final.absolutePath, System.currentTimeMillis(), backup.length(), final.length())
-                ConvertBackup.record(ctx, e)
                 return final.absolutePath to e
             }
         }
@@ -335,7 +331,10 @@ class ConvertService : Service() {
         private const val NOTIF_ID = 77
         private const val DONE_ID = 78
 
-        fun notifyDone(ctx: Context, failed: Boolean, text: String?) {
+        fun notifyDone(
+            ctx: Context, failed: Boolean, text: String?,
+            title: String = if (failed) "No se pudo convertir" else "Video convertido"
+        ) {
             val nm = ctx.getSystemService(NOTIFICATION_SERVICE) as NotificationManager
             channel(nm)
             val open = PendingIntent.getActivity(
@@ -344,7 +343,7 @@ class ConvertService : Service() {
             )
             val n = NotificationCompat.Builder(ctx, CHANNEL)
                 .setSmallIcon(if (failed) android.R.drawable.stat_notify_error else android.R.drawable.stat_sys_download_done)
-                .setContentTitle(if (failed) "No se pudo convertir" else "Video convertido")
+                .setContentTitle(title)
                 .setContentText(text?.lineSequence()?.firstOrNull().orEmpty())
                 .setStyle(NotificationCompat.BigTextStyle().bigText(text.orEmpty()))
                 .setContentIntent(open).setAutoCancel(true).build()
@@ -370,6 +369,15 @@ class ConvertService : Service() {
             stopSelf()
         }
         return START_NOT_STICKY
+    }
+
+    /** Android 15+: 6 horas al día para este tipo de servicio; si no se detiene aquí, cierra la app. */
+    override fun onTimeout(startId: Int, fgsType: Int) {
+        if (BatchJob.running) {
+            BatchJob.timeLimit()
+            notifyDone(this, true, BatchJob.pausedReason, title = "Lote en pausa")
+        } else ConvertJob.cancel()
+        stopSelf()
     }
 
     private fun show() {

@@ -23,49 +23,16 @@ object FileOps {
     fun isInside(child: String, parent: String): Boolean =
         child == parent || child.startsWith("$parent/")
 
-    /** "foto.jpg" → "foto (1).jpg" si ya existe. */
-    fun uniqueTarget(dir: File, name: String): File {
-        val first = File(dir, name)
-        if (!first.exists()) return first
-        val dot = name.lastIndexOf('.')
-        val base = if (dot > 0) name.substring(0, dot) else name
-        val ext = if (dot > 0) name.substring(dot) else ""
-        var i = 1
-        while (true) {
-            val f = File(dir, "$base ($i)$ext")
-            if (!f.exists()) return f
-            i++
-        }
-    }
+    /** Devuelve el archivo ya movido, o null si no se pudo. */
+    fun move(src: File, destDir: File): File? = into(src, destDir, FileMove::move)
 
-    /** Mueve dentro del mismo almacenamiento (instantáneo); si falla, copia y borra. */
-    fun move(src: File, destDir: File): File? {
-        if (!destDir.exists() && !destDir.mkdirs()) return null
-        val target = uniqueTarget(destDir, src.name)
-        if (src.renameTo(target)) return target
-        return try {
-            if (src.copyRecursively(target, overwrite = false)) {
-                target.setLastModified(src.lastModified())
-                src.deleteRecursively()
-                target
-            } else null
-        } catch (e: Exception) {
-            target.deleteRecursively()
-            null
-        }
-    }
+    /** Devuelve la copia, o null si no se pudo (sin dejar restos). */
+    fun copy(src: File, destDir: File): File? = into(src, destDir, FileMove::copy)
 
-    fun copy(src: File, destDir: File): File? {
+    private fun into(src: File, destDir: File, op: (File, File) -> Boolean): File? {
         if (!destDir.exists() && !destDir.mkdirs()) return null
-        val target = uniqueTarget(destDir, src.name)
-        return try {
-            if (src.copyRecursively(target, overwrite = false)) {
-                target.setLastModified(src.lastModified())
-                target
-            } else null
-        } catch (e: Exception) {
-            null
-        }
+        val target = FileMove.uniqueTarget(destDir, src.name)
+        return target.takeIf { op(src, it) }
     }
 
     /** Borrado permanente: no pasa por ninguna papelera. */
@@ -86,8 +53,11 @@ object FileOps {
         }
     }
 
-    private fun uriFor(context: Context, path: String) =
-        FileProvider.getUriForFile(context, "${context.packageName}.files", File(path))
+    /** Permiso temporal para que otra app lea [path]. */
+    fun uriFor(context: Context, path: String): android.net.Uri {
+        Vault.handOut(path)
+        return FileProvider.getUriForFile(context, "${context.packageName}.files", File(path))
+    }
 
     /** Compartir uno o varios archivos con cualquier app (WhatsApp, Gmail, Drive…). */
     fun share(context: Context, paths: List<String>) {
@@ -145,7 +115,7 @@ object FileOps {
 
     fun open(context: Context, path: String) {
         try {
-            val uri = FileProvider.getUriForFile(context, "${context.packageName}.files", File(path))
+            val uri = uriFor(context, path)
             val intent = Intent(Intent.ACTION_VIEW)
                 .setDataAndType(uri, FileTypes.mimeOf(path))
                 .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)

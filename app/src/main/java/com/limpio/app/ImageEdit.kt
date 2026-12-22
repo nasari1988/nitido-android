@@ -6,7 +6,6 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Matrix
 import android.widget.Toast
-import androidx.core.content.FileProvider
 import androidx.exifinterface.media.ExifInterface
 import java.io.File
 
@@ -42,7 +41,7 @@ object ImageEdit {
     /** Abre el selector del sistema: fondo de pantalla, foto de contacto, etc. */
     fun setAs(ctx: Context, path: String) {
         try {
-            val uri = FileProvider.getUriForFile(ctx, "${ctx.packageName}.files", File(path))
+            val uri = FileOps.uriFor(ctx, path)
             val intent = Intent(Intent.ACTION_ATTACH_DATA)
                 .setDataAndType(uri, FileTypes.mimeOf(path))
                 .putExtra("mimeType", FileTypes.mimeOf(path))

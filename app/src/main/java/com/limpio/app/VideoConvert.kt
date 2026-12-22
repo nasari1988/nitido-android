@@ -50,7 +50,9 @@ data class VideoProbe(
     val videoMime: String?, val width: Int, val height: Int, val fps: Float, val videoBitrate: Int, // bitrate bps, 0 if unknown
     val audioMime: String?, val audioSupportedByPhone: Boolean, val audioSupportedByFfmpeg: Boolean,
     val fragmented: Boolean,
-    val rotation: Int
+    val rotation: Int,
+    /** Cuadros reales según el índice (0 = no se sabe). */
+    val videoSamples: Long = 0
 )
 
 /** Reglas puras (sin clases de Android; se prueban en cada compilación). */
@@ -211,7 +213,8 @@ object VideoConvert {
             ),
             audioSupportedByFfmpeg = mime != null && ffmpegDecodes(mime),
             fragmented = fragmented,
-            rotation = rotation
+            rotation = rotation,
+            videoSamples = frag?.videoSamples ?: 0L
         )
     }
 
@@ -315,6 +318,8 @@ object VideoConvert {
             .setAssetLoaderFactory(DefaultAssetLoaderFactory(ctx, AudioFallbackDecoderFactory(ctx), Clock.DEFAULT))
             .setEncoderFactory(encoders.build())
             .setAudioMimeType(MimeTypes.AUDIO_AAC)
+            // Más paciencia antes de rendirse con ERROR_CODE_MUXING_TIMEOUT.
+            .setMaxDelayBetweenMuxerSamplesMs(60_000)
         if (!fix) {
             builder.setVideoMimeType(if (mode == ConvertMode.HEVC) MimeTypes.VIDEO_H265 else MimeTypes.VIDEO_H264)
         }
@@ -454,19 +459,14 @@ object VideoConvert {
         }
 
         if (src.videoMime != null) {
-            // En un fMP4, MediaExtractor puede leer solo el primer fragmento: no se cuenta el original.
+            // En un fMP4, MediaExtractor puede leer solo el primer fragmento: vale la cuenta exacta de FragMp4.
+            // (Duración × cps no sirve: el audio puede durar más que el video.)
             val share = if (src.fragmented) 1f else 0.5f
             val frames = countSamples(dst.absolutePath, durationMs) { onProgress(it * share) }
-            if (src.fragmented) {
-                val expected = src.durationMs / 1000.0 * src.fps
-                if (expected > 0 && abs(frames - expected) > expected * 0.02 + 2) {
-                    return "Faltan cuadros de video ($frames de unos ${expected.roundToLong()})."
-                }
-            } else {
-                val original = countSamples(src.path, src.durationMs) { onProgress(0.5f + it * 0.5f) }
-                if (abs(frames - original) > original / 100 + 2) {
-                    return "Faltan cuadros de video ($frames de $original)."
-                }
+            val original = if (src.fragmented) src.videoSamples
+            else countSamples(src.path, src.durationMs) { onProgress(0.5f + it * 0.5f) }
+            if (abs(frames - original) > original / 100 + 2) {
+                return "Faltan cuadros de video ($frames de $original)."
             }
         }
 

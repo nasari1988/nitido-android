@@ -114,7 +114,8 @@ class Scanner(private val context: Context) {
             // Android 11+ no permite leer Android/data de otras apps.
             if (path == androidDataPath) return false
 
-            if ((parentPath == androidMediaPath || parentPath == androidObbPath) &&
+            // Si Android no dio la lista de apps (debe incluir a esta misma), nada se da por desinstalado.
+            if (context.packageName in installedVersions && (parentPath == androidMediaPath || parentPath == androidObbPath) &&
                 !installedVersions.containsKey(c.name)
             ) {
                 val (size, count) = measure(c)
@@ -126,7 +127,12 @@ class Scanner(private val context: Context) {
             if (c.name.lowercase() in CACHE_DIR_NAMES) {
                 val (size, count) = measure(c)
                 if (count == 0) return true
-                cache += CleanItem(path, size, true, c.lastModified(), true, "Carpeta · $count archivos")
+                // Las ocultas y las de apps son basura segura; un "Temp" cualquiera puede ser del usuario.
+                val sure = c.name.startsWith(".") || c.name.equals("lost.dir", true) || path.startsWith("$androidMediaPath/")
+                cache += CleanItem(
+                    path, size, true, c.lastModified(), sure,
+                    "Carpeta · $count archivos" + if (sure) "" else " · revisa antes de borrar"
+                )
                 return false
             }
 

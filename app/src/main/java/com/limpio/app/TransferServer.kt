@@ -60,6 +60,11 @@ class TransferServer(
 
         fun enc(s: String): String = URLEncoder.encode(s, "UTF-8").replace("+", "%20")
 
+        /** El nombre va como dato, nunca dentro del código: un apóstrofo anulaba la pregunta y borraba directo. */
+        fun deleteForm(rel: String, name: String) =
+            "<form method=\"post\" action=\"/del?p=$rel\" data-n=\"${esc(name)}\" style=\"display:inline\" " +
+                "onsubmit=\"return confirm('¿Borrar '+this.dataset.n+' para siempre?')\"><button class=\"del\">Borrar</button></form>"
+
         fun size(b: Long): String = when {
             b >= 1L shl 30 -> "%.1f GB".format(b / (1L shl 30).toDouble())
             b >= 1L shl 20 -> "%.1f MB".format(b / (1L shl 20).toDouble())
@@ -214,20 +219,6 @@ class TransferServer(
         }
     }
 
-    private fun uniqueTarget(dir: File, name: String): File {
-        var f = File(dir, name)
-        if (!f.exists()) return f
-        val dot = name.lastIndexOf('.')
-        val base = if (dot > 0) name.substring(0, dot) else name
-        val ext = if (dot > 0) name.substring(dot) else ""
-        var i = 1
-        while (true) {
-            f = File(dir, "$base ($i)$ext")
-            if (!f.exists()) return f
-            i++
-        }
-    }
-
     private fun upload(s: IHTTPSession): Response {
         if (readOnly()) return forbidden("Modo solo lectura: no se permite subir")
         val dir = resolve(param(s, "p")) ?: return forbidden("Ruta no permitida")
@@ -241,13 +232,15 @@ class TransferServer(
         keys.forEachIndexed { i, key ->
             val raw = names.getOrNull(i) ?: "archivo"
             val name = raw.substringAfterLast('/').substringAfterLast('\\').trim().ifEmpty { "archivo" }
-            val dest = uniqueTarget(dir, name)
+            val dest = FileMove.uniqueTarget(dir, name)
             val tmp = File(files.getValue(key))
-            if (!tmp.renameTo(dest)) { tmp.copyTo(dest); tmp.delete() }
-            saved += dest.absolutePath
+            if (FileMove.move(tmp, dest)) saved += dest.absolutePath
         }
         onChange(saved)
         onEvent("La computadora subió ${saved.size} archivo(s) a ${dir.name}")
+        if (saved.size < keys.size) return newFixedLengthResponse(
+            Response.Status.INTERNAL_ERROR, MIME_PLAINTEXT, "Se guardaron ${saved.size} de ${keys.size}. Revisa el espacio libre del teléfono."
+        )
         return if (param(s, "ajax") == "1") newFixedLengthResponse(Response.Status.OK, MIME_PLAINTEXT, "ok ${saved.size}")
         else redirect("/b?p=" + enc(relOf(dir)))
     }
@@ -345,7 +338,7 @@ class TransferServer(
             val actions = buildString {
                 if (f.isDirectory) append("<a href=\"/zip?p=$r\">ZIP</a>") else append("<a href=\"/dl?p=$r\">Descargar</a>")
                 if (!ro && !isProtected(f.absolutePath)) append(
-                    "<form method=\"post\" action=\"/del?p=$r\" onsubmit=\"return confirm('¿Borrar ${esc(f.name).replace("'", "\\'")} para siempre?')\" style=\"display:inline\"><button class=\"del\">Borrar</button></form>"
+                    deleteForm(r, f.name)
                 )
             }
             """<div class="it"><a class="th" href="$open" ${if (f.isDirectory) "" else "target=\"_blank\""}>$icon$th</a>

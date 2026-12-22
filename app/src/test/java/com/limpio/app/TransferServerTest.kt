@@ -36,6 +36,15 @@ class TransferServerTest {
         assertEquals(java.io.File(root, "a").canonicalFile, s.resolve("/a/"))
     }
 
+    /** Con un apóstrofo, la confirmación se rompía y borraba sin preguntar. */
+    @Test
+    fun elNombreNoEntraAlCodigoDeBorrar() {
+        val html = TransferServer.deleteForm("x", "Mom's trip.jpg")
+        val code = html.substringAfter("onsubmit=\"").substringBefore('"')
+        assertEquals("return confirm('¿Borrar '+this.dataset.n+' para siempre?')", code)
+        assertEquals("Mom&#39;s trip.jpg", html.substringAfter("data-n=\"").substringBefore('"'))
+    }
+
     @Test
     fun escapaHtml() {
         assertEquals("&lt;script&gt;&quot;x&quot;&amp;&#39;", TransferServer.esc("<script>\"x\"&'"))

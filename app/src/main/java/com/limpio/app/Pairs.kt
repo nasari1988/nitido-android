@@ -167,9 +167,18 @@ class PairsViewModel(app: Application) : AndroidViewModel(app) {
 
     fun beforeCount(): Int = beforeDir?.let { File(it).list()?.size } ?: 0
 
+    /** Antes, Después y la carpeta de imágenes deben ser distintas (Android no distingue mayúsculas). */
+    private fun foldersOk(): Boolean {
+        val dirs = listOfNotNull(folder, beforeDir, afterDir).map { File(it).canonicalPath.lowercase() }
+        val ok = dirs.distinct().size == dirs.size
+        error = if (ok) null else "Elige tres carpetas distintas: la de imágenes, Antes y Después."
+        return ok
+    }
+
     // ---------- Buscar ----------
     fun start() {
         val f = folder ?: return
+        if (!foldersOk()) return
         job?.cancel()
         phase = PairsPhase.SCANNING
         error = null
@@ -306,19 +315,11 @@ class PairsViewModel(app: Application) : AndroidViewModel(app) {
         val be = File(before).extension; val ae = File(after).extension
         while (File(bd, PairMath.numberName(n, be)).exists() || File(ad, PairMath.numberName(n, ae)).exists()) n++
         val bt = File(bd, PairMath.numberName(n, be)); val at = File(ad, PairMath.numberName(n, ae))
-        if (!moveFile(File(before), bt)) return false
-        if (!moveFile(File(after), at)) { moveFile(bt, File(before)); return false }
+        if (!FileMove.move(File(before), bt)) return false
+        if (!FileMove.move(File(after), at)) { FileMove.move(bt, File(before)); return false }
         lastName = PairMath.numberName(n, be)
         nextNumber = n + 1
         return true
-    }
-
-    private fun moveFile(from: File, to: File): Boolean {
-        if (from.renameTo(to)) return true
-        return try {
-            from.copyTo(to, overwrite = false)
-            if (to.length() == from.length()) { from.delete(); true } else { to.delete(); false }
-        } catch (e: Exception) { false }
     }
 
     fun notPair() {
@@ -387,6 +388,7 @@ class PairsViewModel(app: Application) : AndroidViewModel(app) {
     fun startVerify() {
         val bd = beforeDir ?: return
         val ad = afterDir ?: return
+        if (!foldersOk()) return
         job?.cancel()
         phase = PairsPhase.VERIFY_LOADING
         progress = 0f
@@ -439,8 +441,12 @@ class PairsViewModel(app: Application) : AndroidViewModel(app) {
                 val tmpB = File(bd, ".cambio_" + File(b).name)
                 val newB = File(bd, key + "." + File(a).extension)
                 val newA = File(ad, key + "." + File(b).extension)
-                moveFile(File(b), tmpB) && moveFile(File(a), newB).also { if (!it) moveFile(tmpB, File(b)) } &&
-                    moveFile(tmpB, newA)
+                when {
+                    !FileMove.move(File(b), tmpB) -> false
+                    !FileMove.move(File(a), newB) -> { FileMove.move(tmpB, File(b)); false }
+                    !FileMove.move(tmpB, newA) -> { FileMove.move(newB, File(a)); FileMove.move(tmpB, File(b)); false }
+                    else -> true
+                }
             }
             if (ok) {
                 val bd = File(b).parentFile!!; val ad = File(a).parentFile!!
@@ -459,7 +465,7 @@ class PairsViewModel(app: Application) : AndroidViewModel(app) {
                     var t = File(src, "par${key}_$tag.${File(p).extension}")
                     var n = 2
                     while (t.exists()) t = File(src, "par${key}_${tag}_${n++}.${File(p).extension}")
-                    moveFile(File(p), t)
+                    FileMove.move(File(p), t)
                 }
             }
             replaceRow(key, null)

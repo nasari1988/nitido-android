@@ -27,7 +27,6 @@ import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.security.KeyStore
-import java.security.MessageDigest
 import java.util.UUID
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
@@ -171,8 +170,9 @@ object Vault {
             SecretKeySpec(c.doFinal(bytes.copyOfRange(12, bytes.size)), "AES")
         }
         dataKey = key
-        items = readIndex(ctx)
-        tempDir(ctx).listFiles()?.forEach { it.deleteRecursively() }
+        items = readIndex(ctx, key)
+        handedOut.clear()
+        clearTemps(ctx)
         unlocked = true
         true
     } catch (e: KeyPermanentlyInvalidatedException) {
@@ -183,7 +183,28 @@ object Vault {
         false
     }
 
-    fun lock() {
+    /** Copias descifradas que se entregaron a otra app (abrir, compartir): se borran al desbloquear o reiniciar. */
+    private val handedOut = java.util.Collections.synchronizedSet(HashSet<String>())
+
+    fun isTemp(path: String) = path.contains("/vault_open/")
+    fun handOut(path: String) { if (isTemp(path)) handedOut += path }
+
+    fun clearTemps(ctx: Context) {
+        tempDir(ctx).listFiles()?.forEach { if (it.absolutePath !in handedOut) it.deleteRecursively() }
+    }
+
+    /** Cierra lo que se esté viendo o escuchando de la carpeta segura y borra las copias descifradas. */
+    fun closeOpened(ctx: Context) {
+        if (Playback.video?.paths?.any(::isTemp) == true) {
+            Playback.stopNow?.invoke()
+            Playback.video = null
+        }
+        if (Music.currentPath?.let(::isTemp) == true) Music.stop()
+        clearTemps(ctx)
+    }
+
+    fun lock(ctx: Context) {
+        closeOpened(ctx)
         // Nunca se bloquea a mitad de guardar: se espera a que termine.
         if (importing) { lockWhenDone = true; return }
         openAlbum = null
@@ -194,8 +215,7 @@ object Vault {
 
     // ---------- Índice (cifrado) ----------
 
-    private fun readIndex(ctx: Context): List<VaultItem> {
-        val key = dataKey ?: return emptyList()
+    private fun readIndex(ctx: Context, key: SecretKey): List<VaultItem> {
         val f = indexFile(ctx)
         if (!f.exists()) return emptyList()
         val arr = JSONArray(String(VaultCrypto.decryptBytes(key, f.readBytes())))
@@ -208,8 +228,14 @@ object Vault {
         }.sortedByDescending { it.added }
     }
 
-    private fun writeIndex(ctx: Context, list: List<VaultItem>, key: SecretKey? = dataKey) {
-        key ?: return
+    /**
+     * Único modo de cambiar el índice: parte siempre de lo guardado en disco y uno a la vez, para que
+     * guardar, sacar y eliminar al mismo tiempo no se pisen. La llave la da quien llama, así funciona
+     * aunque la carpeta se bloquee a la mitad.
+     */
+    @Synchronized
+    private fun editIndex(ctx: Context, key: SecretKey, change: (List<VaultItem>) -> List<VaultItem>) {
+        val list = change(readIndex(ctx, key))
         val arr = JSONArray()
         list.forEach {
             arr.put(JSONObject().put("id", it.id).put("name", it.name).put("path", it.originalPath)
@@ -217,8 +243,8 @@ object Vault {
         }
         val tmp = File(indexFile(ctx).absolutePath + ".tmp")
         tmp.writeBytes(VaultCrypto.encryptBytes(key, arr.toString().toByteArray()))
-        tmp.renameTo(indexFile(ctx))
-        items = list.sortedByDescending { it.added }
+        if (!tmp.renameTo(indexFile(ctx))) throw java.io.IOException("No se pudo guardar el índice")
+        if (unlocked) items = list.sortedByDescending { it.added }
     }
 
     // ---------- Operaciones (llamar fuera del hilo principal) ----------
@@ -244,7 +270,7 @@ object Vault {
                 else -> "Se guardaron $ok de $total (los demás quedaron donde estaban)"
             }
             StorageChanges.bump()
-            if (lockWhenDone) { lockWhenDone = false; lock() }
+            if (lockWhenDone) { lockWhenDone = false; lock(app) }
         }
     }
 
@@ -265,7 +291,6 @@ object Vault {
             } else if (f.isFile && !Protection.isProtected(p)) work += f to ""
         }
         var ok = 0
-        val list = items.toMutableList()
         val removed = ArrayList<String>()
         work.forEachIndexed { i, (src, album) ->
             onProgress(i, work.size)
@@ -277,9 +302,8 @@ object Vault {
                 val check = FileInputStream(out).use { VaultCrypto.decrypt(key, it, NullOutput) }
                 if (!sha.contentEquals(check)) throw SecurityException("La verificación no coincidió")
                 makeThumb(src)?.let { thumbFile(ctx, id).writeBytes(VaultCrypto.encryptBytes(key, it)) }
-                list += VaultItem(id, src.name, src.absolutePath, src.length(), src.lastModified(), System.currentTimeMillis(), album)
-                // El índice se guarda con la llave capturada: aunque se bloquee, nada queda sin registrar.
-                writeIndex(ctx, list, key)
+                val item = VaultItem(id, src.name, src.absolutePath, src.length(), src.lastModified(), System.currentTimeMillis(), album)
+                editIndex(ctx, key) { it + item }
                 if (FileOps.deletePermanently(src)) removed += src.absolutePath
                 ok++
             } catch (e: Exception) {
@@ -299,7 +323,7 @@ object Vault {
     /** Descifra a un archivo temporal privado para verlo dentro de la app. */
     fun openTemp(ctx: Context, item: VaultItem): File? {
         val key = dataKey ?: return null
-        val dest = FileOps.uniqueTarget(tempDir(ctx), item.name)
+        val dest = FileMove.uniqueTarget(tempDir(ctx), item.name)
         return try {
             FileInputStream(dataFile(ctx, item.id)).use { input -> FileOutputStream(dest).use { VaultCrypto.decrypt(key, input, it) } }
             dest.setLastModified(item.modified)
@@ -313,32 +337,36 @@ object Vault {
     fun restore(ctx: Context, sel: List<VaultItem>): Int {
         val key = dataKey ?: return 0
         var ok = 0
-        val list = items.toMutableList()
         val restored = ArrayList<String>()
         for (item in sel) {
             val parent = File(item.originalPath).parentFile?.takeIf { it.isDirectory || it.mkdirs() }
                 ?: File(Protection.rootPath, "Download/Restaurados").apply { mkdirs() }
-            val dest = FileOps.uniqueTarget(parent, item.name)
+            val dest = FileMove.uniqueTarget(parent, item.name)
             try {
                 FileInputStream(dataFile(ctx, item.id)).use { input -> FileOutputStream(dest).use { VaultCrypto.decrypt(key, input, it) } }
                 dest.setLastModified(item.modified)
+                editIndex(ctx, key) { l -> l.filterNot { it.id == item.id } }
                 dataFile(ctx, item.id).delete(); thumbFile(ctx, item.id).delete()
-                list.removeAll { it.id == item.id }
                 restored += dest.absolutePath
                 ok++
             } catch (e: Exception) {
                 dest.delete()
             }
         }
-        writeIndex(ctx, list, key)
         FileOps.rescan(ctx, restored)
         return ok
     }
 
     fun deleteForever(ctx: Context, sel: List<VaultItem>) {
+        val key = dataKey ?: return
         val ids = sel.map { it.id }.toSet()
+        try {
+            editIndex(ctx, key) { l -> l.filterNot { it.id in ids } }
+        } catch (e: Exception) {
+            message = "No se pudo eliminar: ${e.message}"
+            return
+        }
         ids.forEach { dataFile(ctx, it).delete(); thumbFile(ctx, it).delete() }
-        writeIndex(ctx, items.filterNot { it.id in ids })
     }
 
     fun thumb(ctx: Context, item: VaultItem): Bitmap? {
@@ -394,6 +422,4 @@ object Vault {
         ok
     } catch (e: Exception) { false }
 
-    @Suppress("unused")
-    private fun sha(b: ByteArray) = MessageDigest.getInstance("SHA-256").digest(b)
 }

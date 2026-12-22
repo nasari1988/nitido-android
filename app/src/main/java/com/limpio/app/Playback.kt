@@ -317,6 +317,8 @@ data class VideoRequest(val paths: List<String>, val index: Int, val source: Str
 
 object Playback {
     var video by mutableStateOf<VideoRequest?>(null)
+    /** Detiene el video abierto al instante (la pantalla no se redibuja mientras la app está oculta). */
+    var stopNow: (() -> Unit)? = null
 
     fun playVideo(paths0: List<String>, start0: Int, source: String? = null) {
         if (paths0.isEmpty()) return

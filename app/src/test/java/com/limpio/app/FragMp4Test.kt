@@ -66,6 +66,16 @@ class FragMp4Test {
     @Test
     fun samplesInMoovAndFragments() = roundTrip("frag_moov.mp4")
 
+    /** 131 cuadros a 30 cps con audio más largo: duración × cps esperaba 141 y rechazaba un video completo. */
+    @Test
+    fun cuentaCuadrosRealesAunqueElAudioDureMas() {
+        val src = fixture("frag_audio_largo.mp4")
+        val info = FragMp4.probe(src)
+        assertTrue(info.fragmented)
+        assertEquals(131L, info.videoSamples)
+        assertEquals(131L, FragMp4.defragment(src, File(tmp.root, "out.mp4")).videoSamples)
+    }
+
     @Test
     fun truncatedThrows() {
         val src = fixture("truncated.mp4")

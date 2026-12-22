@@ -207,10 +207,10 @@ class AppsViewModel(app: Application) : AndroidViewModel(app) {
                     try {
                         val base = "${a.label.replace(Regex("[\\\\/:*?\"<>|]"), "_")}_${a.version}"
                         val target = if (a.apkPaths.size == 1) {
-                            FileOps.uniqueTarget(dir, "$base.apk").also { File(a.apkPaths[0]).copyTo(it) }
+                            FileMove.uniqueTarget(dir, "$base.apk").also { File(a.apkPaths[0]).copyTo(it) }
                         } else {
                             // App dividida en partes: se guardan juntas en un .apks
-                            FileOps.uniqueTarget(dir, "$base.apks").also { t ->
+                            FileMove.uniqueTarget(dir, "$base.apks").also { t ->
                                 ZipOutputStream(t.outputStream()).use { z ->
                                     a.apkPaths.forEach { p ->
                                         z.putNextEntry(ZipEntry(File(p).name)); File(p).inputStream().use { it.copyTo(z) }; z.closeEntry()

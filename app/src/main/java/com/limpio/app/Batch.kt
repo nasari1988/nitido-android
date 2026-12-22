@@ -227,7 +227,7 @@ object BatchJob {
                         throw e
                     } catch (e: Throwable) {
                         item.state = BatchState.FAILED
-                        item.message = (e.message ?: "Falló") + ". Original intacto"
+                        item.message = (e.message ?: "Falló").trimEnd('.') + ". Original intacto"
                     }
                     onChanged?.invoke()
                 }
@@ -242,6 +242,12 @@ object BatchJob {
     }
 
     fun stop() { pauseRequested = true; job?.cancel() }
+
+    /** Android corta los trabajos en segundo plano a las 6 horas: se pausa y queda listo para continuar. */
+    fun timeLimit() {
+        pausedReason = "Android detuvo el trabajo tras 6 horas en segundo plano. Toca Continuar para seguir."
+        job?.cancel()
+    }
 
     fun done() = items.count { it.state == BatchState.DONE }
     fun failed() = items.count { it.state == BatchState.FAILED }

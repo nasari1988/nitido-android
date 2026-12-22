@@ -340,6 +340,7 @@ fun VideoPlayerScreen(req: VideoRequest, onClose: () -> Unit) {
             }
         }
         player.addListener(listener)
+        Playback.stopNow = { player.stop() }
         val window = activity?.window
         val insets = window?.let { WindowCompat.getInsetsController(it, view) }
         insets?.hide(WindowInsetsCompat.Type.systemBars())
@@ -348,6 +349,7 @@ fun VideoPlayerScreen(req: VideoRequest, onClose: () -> Unit) {
         val pipListener = Consumer<androidx.core.app.PictureInPictureModeChangedInfo> { inPip = it.isInPictureInPictureMode }
         (activity as? ComponentActivity)?.addOnPictureInPictureModeChangedListener(pipListener)
         onDispose {
+            Playback.stopNow = null
             saveNow()
             player.removeListener(listener)
             session?.release()

@@ -522,6 +522,11 @@ class BrowseViewModel(app: Application) : AndroidViewModel(app) {
         viewer = l
     }
 
+    /** Al bloquear la carpeta segura, lo que se veía de ella se cierra. */
+    fun closeVaultViewer() {
+        if (viewer?.any { Vault.isTemp(it.path) } == true) viewer = null
+    }
+
     fun closeViewer() {
         viewer = null
     }
@@ -691,7 +696,7 @@ class BrowseViewModel(app: Application) : AndroidViewModel(app) {
         busy = "Comprimiendo…"
         viewModelScope.launch {
             val dest = withContext(Dispatchers.IO) {
-                val target = FileOps.uniqueTarget(dir, "$base.zip")
+                val target = FileMove.uniqueTarget(dir, "$base.zip")
                 if (ZipOps.zip(sel.map { File(it.path) }, target)) target.also { FileOps.rescan(ctx, listOf(it.absolutePath)) } else null
             }
             afterChange(if (dest != null) "Se creó ${dest.name} en ${Protection.relative(dir.absolutePath)}" else "No se pudo comprimir")
@@ -704,7 +709,7 @@ class BrowseViewModel(app: Application) : AndroidViewModel(app) {
         busy = "Extrayendo…"
         viewModelScope.launch {
             val (count, dest) = withContext(Dispatchers.IO) {
-                val target = FileOps.uniqueTarget(parent, e.name.substringBeforeLast('.'))
+                val target = FileMove.uniqueTarget(parent, e.name.substringBeforeLast('.'))
                 val n = ZipOps.unzip(File(e.path), target)
                 if (n >= 0) FileOps.rescan(ctx, listOf(target.absolutePath)) else target.deleteRecursively()
                 n to target

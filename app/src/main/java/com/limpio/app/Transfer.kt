@@ -206,6 +206,12 @@ class TransferService : Service() {
         return START_NOT_STICKY
     }
 
+    /** Android 15+: 6 horas al día en segundo plano; si no se detiene aquí, cierra la app. */
+    override fun onTimeout(startId: Int, fgsType: Int) {
+        Transfer.log("Android lo detuvo tras 6 horas en segundo plano")
+        stopSelf()
+    }
+
     private fun startInForeground(text: String) {
         val nm = getSystemService(NOTIFICATION_SERVICE) as NotificationManager
         if (Build.VERSION.SDK_INT >= 26) {

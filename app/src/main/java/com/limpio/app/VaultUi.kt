@@ -79,7 +79,7 @@ fun VaultScreen(browse: BrowseViewModel, onExit: () -> Unit, onGoExplore: () -> 
     var selection by remember { mutableStateOf<Set<String>>(emptySet()) }
     var confirmDelete by remember { mutableStateOf(false) }
 
-    fun exit() { Vault.lock(); onExit() }
+    fun exit() { Vault.lock(ctx); onExit() }
     BackHandler {
         when {
             selection.isNotEmpty() -> selection = emptySet()
@@ -107,7 +107,7 @@ fun VaultScreen(browse: BrowseViewModel, onExit: () -> Unit, onGoExplore: () -> 
                     Vault.openAlbum ?: "Carpeta segura", style = MaterialTheme.typography.titleLarge,
                     fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis
                 )
-                if (Vault.unlocked) IconButton(onClick = { Vault.lock() }) { Icon(Icons.Filled.Lock, "Bloquear") }
+                if (Vault.unlocked) IconButton(onClick = { Vault.lock(ctx) }) { Icon(Icons.Filled.Lock, "Bloquear") }
             } else {
                 IconButton(onClick = { selection = emptySet() }) { Icon(Icons.Filled.Close, "Cancelar") }
                 Text("${selection.size}", style = MaterialTheme.typography.titleLarge, modifier = Modifier.weight(1f))
