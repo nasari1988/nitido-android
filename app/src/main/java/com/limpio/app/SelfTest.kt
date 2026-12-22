@@ -466,21 +466,27 @@ class SelfTestViewModel(app: Application) : AndroidViewModel(app) {
         }
 
         test("Reparar video sin índice") {
-            // Se reacomoda el video más chico del teléfono a una copia temporal (el original no se toca).
-            val v = MediaQueries.category(ctx, BrowseCategory.VIDEOS)
-                .filter { VideoRepair.canTry(it.path) && it.size in 1..(150L shl 20) }.minByOrNull { it.size }
-                ?: return@test TestStatus.SKIP to "No hay videos MP4 de menos de 150 MB para probar"
-            val out = File(ctx.cacheDir, "reparado_prueba.mp4").apply { delete() }
+            // Busca videos sin índice; prueba la reparación del más chico en una copia temporal (el original no se toca).
+            val vids = MediaQueries.category(ctx, BrowseCategory.VIDEOS).filter { VideoRepair.canTry(it.path) }
             val t0 = System.currentTimeMillis()
-            val err = withContext(Dispatchers.IO) { VideoRepair.remux(v.path, out) }
-            val ms = System.currentTimeMillis() - t0
-            val d0 = VideoRepair.durationMs(v.path); val d1 = VideoRepair.durationMs(out.absolutePath)
-            val size = out.length()
+            val frag = withContext(Dispatchers.IO) {
+                vids.mapNotNull { e -> runCatching { FragMp4.probe(File(e.path)) }.getOrNull()?.takeIf { it.fragmented }?.let { e to it } }
+            }
+            val probeMs = System.currentTimeMillis() - t0
+            val small = frag.filter { it.first.size < (150L shl 20) }.minByOrNull { it.first.size }
+                ?: return@test (if (frag.isEmpty()) TestStatus.SKIP to "Revisé ${vids.size} videos en $probeMs ms: ninguno sin índice"
+                    else TestStatus.SKIP to "${frag.size} videos sin índice, todos de más de 150 MB (no se prueban aquí)")
+            val (e, info) = small
+            val out = File(ctx.cacheDir, "reparado_prueba.mp4").apply { delete() }
+            val r = withContext(Dispatchers.IO) { runCatching { FragMp4.defragment(File(e.path), out) } }
+            val check = runCatching { FragMp4.probe(out) }.getOrNull()
+            val androidDur = VideoRepair.durationMs(out.absolutePath)
             out.delete()
             check(
-                err == null && d1 > 0 && kotlin.math.abs(d1 - d0) <= maxOf(2000L, d0 / 50),
-                "Copia sin recodificar de \"${v.name}\" (${v.size shr 20} MB → ${size shr 20} MB, ${d1 / 1000} s) en $ms ms",
-                err ?: "La duración no coincide: ${d0 / 1000} s vs ${d1 / 1000} s"
+                r.isSuccess && check != null && !check.fragmented && check.samples == info.samples &&
+                    check.dataBytes == info.dataBytes && kotlin.math.abs(androidDur - info.durationMs) <= maxOf(1500L, info.durationMs / 100),
+                "${frag.size} videos sin índice. Copia de prueba de \"${e.name}\": ${info.samples} cuadros completos, ${androidDur / 1000} s",
+                r.exceptionOrNull()?.message ?: "La copia no coincide: ${check?.samples} de ${info.samples} cuadros, ${androidDur / 1000} s"
             )
         }
 

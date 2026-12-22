@@ -40,6 +40,7 @@ import androidx.compose.material.icons.automirrored.filled.PlaylistAdd
 import androidx.compose.material.icons.automirrored.filled.Sort
 import androidx.compose.material.icons.filled.Android
 import androidx.compose.material.icons.filled.Archive
+import androidx.compose.material.icons.filled.Build
 import androidx.compose.material.icons.filled.ArrowDropDown
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.CleaningServices
@@ -462,6 +463,14 @@ private fun ListScreen(vm: BrowseViewModel, snackbar: SnackbarHostState, onMoveT
                                     }
                                     MenuItem("Copiar ruta", Icons.Filled.Link) { selMenu = false; vm.clearSelection(); FileOps.copyPath(ctx, single.path) }
                                 }
+                                if (single != null && single.kind == FileKind.VIDEO && VideoRepair.canTry(single.path)) {
+                                    MenuItem("Reparar video (copia verificada)", Icons.Filled.Build) {
+                                        selMenu = false
+                                        vm.clearSelection()
+                                        RepairJob.onSaved = { vm.load() }
+                                        RepairJob.start(single.path)
+                                    }
+                                }
                                 if (sel.any { it.kind == FileKind.AUDIO || it.kind == FileKind.VIDEO }) {
                                     MenuItem("Agregar a lista", Icons.AutoMirrored.Filled.PlaylistAdd) {
                                         selMenu = false
@@ -620,6 +629,7 @@ private fun ListScreen(vm: BrowseViewModel, snackbar: SnackbarHostState, onMoveT
     }
 
     addToList?.let { p -> AddToPlaylistDialog(p) { addToList = null } }
+    if (Playback.video == null) RepairDialog(onPlay = { copy -> Playback.playVideo(listOf(copy), 0, "Copia reparada") })
     if (newFolder) {
         NameDialog("Nueva carpeta", "", onDismiss = { newFolder = false }) { newFolder = false; vm.newFolder(it) }
     }

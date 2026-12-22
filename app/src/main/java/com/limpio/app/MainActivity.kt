@@ -254,7 +254,7 @@ fun ArchivosApp(
         // Pantallas completas encima de todo (incluida la barra inferior).
         if (browse.viewer != null) MediaViewer(browse)
         if (Music.showNowPlaying) NowPlayingScreen()
-        Playback.video?.let { req -> VideoPlayerScreen(req, onClose = { Playback.video = null }) }
+        Playback.video?.let { req -> androidx.compose.runtime.key(req) { VideoPlayerScreen(req, onClose = { Playback.video = null }) } }
         DetailsDialog(browse)
     }
 }

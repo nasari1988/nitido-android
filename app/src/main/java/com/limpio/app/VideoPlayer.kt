@@ -200,11 +200,8 @@ fun VideoPlayerScreen(req: VideoRequest, onClose: () -> Unit) {
     // Videos sin índice (MP4 por fragmentos): duración leída aparte y opción de repararlos.
     var seekable by remember { mutableStateOf(true) }
     var knownDur by remember { mutableLongStateOf(0L) }
-    var repairing by remember { mutableStateOf<Float?>(null) }
     var askRepair by remember { mutableStateOf(false) }
     var repairDismissed by remember { mutableStateOf<String?>(null) }
-    var repairError by remember { mutableStateOf<String?>(null) }
-    var repairDone by remember { mutableStateOf<String?>(null) }
     val scope = androidx.compose.runtime.rememberCoroutineScope()
     var seeking by remember { mutableStateOf<Float?>(null) }
     var controls by remember { mutableStateOf(true) }
@@ -392,20 +389,6 @@ fun VideoPlayerScreen(req: VideoRequest, onClose: () -> Unit) {
         knownDur = 0L
         knownDur = withContext(Dispatchers.IO) { VideoRepair.durationMs(path) }
     }
-    fun startRepair() {
-        val target = path
-        repairing = 0f
-        scope.launch {
-            val r = withContext(Dispatchers.IO) {
-                VideoRepair.repairCopy(target) { p -> scope.launch { repairing = p } }
-            }
-            repairing = null
-            r.onFailure { repairError = it.message ?: "No se pudo reparar" }
-            r.onSuccess { copy ->
-                repairDone = copy
-            }
-        }
-    }
     LaunchedEffect(countdown) {
         val c = countdown ?: return@LaunchedEffect
         if (c > 0) { delay(1000); if (countdown == c) countdown = c - 1 }
@@ -489,7 +472,7 @@ fun VideoPlayerScreen(req: VideoRequest, onClose: () -> Unit) {
         }
 
         // Aviso de video sin índice.
-        if (!seekable && !inPip && !locked && repairing == null && repairDismissed != path && VideoRepair.canTry(path)) {
+        if (!seekable && !inPip && !locked && !RepairJob.running && repairDismissed != path && VideoRepair.canTry(path)) {
             Row(
                 Modifier.align(Alignment.TopCenter).safeDrawingPadding().padding(top = 64.dp, start = 16.dp, end = 16.dp)
                     .widthIn(max = 460.dp).clip(RoundedCornerShape(16.dp)).background(Color(0xE61C1C1E)).padding(start = 14.dp),
@@ -501,39 +484,7 @@ fun VideoPlayerScreen(req: VideoRequest, onClose: () -> Unit) {
                 IconButton(onClick = { repairDismissed = path }) { Icon(Icons.Filled.Close, "Ocultar", tint = Color(0xAAFFFFFF)) }
             }
         }
-        repairing?.let { p ->
-            Column(
-                Modifier.align(Alignment.Center).clip(RoundedCornerShape(20.dp)).background(Color(0xE61C1C1E)).padding(20.dp),
-                horizontalAlignment = Alignment.CenterHorizontally
-            ) {
-                Text("Reparando video… ${(p * 100).toInt()} %", color = Color.White, fontWeight = FontWeight.SemiBold)
-                Spacer(Modifier.height(10.dp))
-                androidx.compose.material3.LinearProgressIndicator(progress = { p }, modifier = Modifier.width(220.dp))
-                Spacer(Modifier.height(6.dp))
-                Text("Tu original no se toca", color = Color(0xAAFFFFFF), style = MaterialTheme.typography.labelSmall)
-            }
-        }
-        repairError?.let { e ->
-            androidx.compose.material3.AlertDialog(
-                onDismissRequest = { repairError = null },
-                title = { Text("No se pudo reparar") },
-                text = { Text(e) },
-                confirmButton = { TextButton(onClick = { repairError = null }) { Text("Entendido") } }
-            )
-        }
-        repairDone?.let { copy ->
-            androidx.compose.material3.AlertDialog(
-                onDismissRequest = { repairDone = null },
-                title = { Text("Copia reparada lista") },
-                text = {
-                    Text(
-                        "Se guardó como \"${File(copy).name}\" en la misma carpeta. Tu original no se tocó. " +
-                            "Revisa la copia y, si está bien, borra el original tú mismo."
-                    )
-                },
-                confirmButton = { TextButton(onClick = { repairDone = null }) { Text("Entendido") } }
-            )
-        }
+        RepairDialog(onPlay = { copy -> Playback.playVideo(listOf(copy), 0, "Copia reparada") })
         if (askRepair) androidx.compose.material3.AlertDialog(
             onDismissRequest = { askRepair = false },
             title = { Text("¿Reparar este video?") },
@@ -543,7 +494,7 @@ fun VideoPlayerScreen(req: VideoRequest, onClose: () -> Unit) {
                         "Tarda alrededor de un minuto por GB y necesita espacio libre igual a su tamaño."
                 )
             },
-            confirmButton = { TextButton(onClick = { askRepair = false; startRepair() }) { Text("Reparar") } },
+            confirmButton = { TextButton(onClick = { askRepair = false; player.pause(); RepairJob.start(path) }) { Text("Reparar") } },
             dismissButton = { TextButton(onClick = { askRepair = false }) { Text("Ahora no") } }
         )
 
