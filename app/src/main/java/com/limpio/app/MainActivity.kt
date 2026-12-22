@@ -191,7 +191,11 @@ fun ArchivosApp(
     apps: AppsViewModel,
 ) {
     val ctx = LocalContext.current
-    LaunchedEffect(Unit) { PlayPrefs.load(ctx); Playlists.load(ctx); Music.connect(ctx) }
+    LaunchedEffect(Unit) {
+        PlayPrefs.load(ctx); Playlists.load(ctx); Music.connect(ctx)
+        // Los originales guardados más de 7 días se borran solos.
+        kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { ConvertBackup.load(ctx); ConvertBackup.purge(ctx) }
+    }
     var tab by rememberSaveable { mutableIntStateOf(0) }
     var tool by rememberSaveable { mutableStateOf<String?>(null) }
     val nav = listOf(
@@ -254,6 +258,10 @@ fun ArchivosApp(
         // Pantallas completas encima de todo (incluida la barra inferior).
         if (browse.viewer != null) MediaViewer(browse)
         if (Music.showNowPlaying) NowPlayingScreen()
+        if (ConvertJob.target != null && Playback.video == null) ConvertScreen(
+            onPlay = { Playback.playVideo(listOf(it), 0) },
+            onBackups = { tab = 2; tool = "backup" }
+        )
         Playback.video?.let { req -> androidx.compose.runtime.key(req) { VideoPlayerScreen(req, onClose = { Playback.video = null }) } }
         DetailsDialog(browse)
     }

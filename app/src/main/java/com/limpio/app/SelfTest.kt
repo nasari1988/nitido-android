@@ -93,7 +93,7 @@ class SelfTestViewModel(app: Application) : AndroidViewModel(app) {
 
     private val ctx: Context get() = getApplication()
     private val sandbox = File(Protection.rootPath, "Download/ArchivosAutoprueba")
-    val total = 38
+    val total = 39
 
     fun run() {
         if (running) return
@@ -500,6 +500,26 @@ class SelfTestViewModel(app: Application) : AndroidViewModel(app) {
                 "AC-3" in yes && "E-AC-3" in yes,
                 "FFmpeg ${androidx.media3.decoder.ffmpeg.FfmpegLibrary.getVersion()} listo: ${yes.joinToString()}",
                 "FFmpeg cargó pero no decodifica Dolby (${yes.joinToString()})"
+            )
+        }
+
+        test("Convertir video a HEVC + AAC") {
+            // Convierte el video más corto del teléfono a una copia temporal (el original no se toca) y la verifica.
+            val v = MediaQueries.category(ctx, BrowseCategory.VIDEOS).filter { it.size in 1..(40L shl 20) }
+                .mapNotNull { e -> runCatching { VideoConvert.probe(ctx, e.path) }.getOrNull()?.takeIf { it.durationMs in 1000..45_000 } }
+                .minByOrNull { it.durationMs }
+                ?: return@test TestStatus.SKIP to "No hay videos cortos (menos de 45 s y 40 MB) para probar"
+            val out = File(ctx.cacheDir, "convertido_prueba.mp4").apply { delete() }
+            val t0 = System.currentTimeMillis()
+            val r = runCatching { VideoConvert.convert(ctx, v.path, out, ConvertMode.HEVC) {} }
+            val ms = System.currentTimeMillis() - t0
+            val err = if (r.isSuccess) withContext(Dispatchers.IO) { VideoConvert.verify(ctx, v, out) } else r.exceptionOrNull()?.message
+            val size = out.length()
+            out.delete()
+            check(
+                err == null,
+                "\"${File(v.path).name}\" (${v.durationMs / 1000} s): ${v.sizeBytes shr 10} KB → ${size shr 10} KB en ${ms / 1000} s, verificado",
+                err ?: "Falló"
             )
         }
 

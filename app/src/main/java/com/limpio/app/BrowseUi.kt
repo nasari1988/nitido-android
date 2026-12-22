@@ -41,6 +41,7 @@ import androidx.compose.material.icons.automirrored.filled.Sort
 import androidx.compose.material.icons.filled.Android
 import androidx.compose.material.icons.filled.Archive
 import androidx.compose.material.icons.filled.Build
+import androidx.compose.material.icons.filled.Transform
 import androidx.compose.material.icons.filled.ArrowDropDown
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.CleaningServices
@@ -462,6 +463,14 @@ private fun ListScreen(vm: BrowseViewModel, snackbar: SnackbarHostState, onMoveT
                                         MenuItem("Abrir con…", Icons.AutoMirrored.Filled.OpenInNew) { selMenu = false; vm.clearSelection(); FileOps.openWith(ctx, single.path) }
                                     }
                                     MenuItem("Copiar ruta", Icons.Filled.Link) { selMenu = false; vm.clearSelection(); FileOps.copyPath(ctx, single.path) }
+                                }
+                                if (single != null && single.kind == FileKind.VIDEO) {
+                                    MenuItem("Convertir video", Icons.Filled.Transform) {
+                                        selMenu = false
+                                        vm.clearSelection()
+                                        ConvertJob.onSaved = { vm.load() }
+                                        ConvertJob.open(ctx, single.path)
+                                    }
                                 }
                                 if (single != null && single.kind == FileKind.VIDEO && VideoRepair.canTry(single.path)) {
                                     MenuItem("Reparar video (copia verificada)", Icons.Filled.Build) {

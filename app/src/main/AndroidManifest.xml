@@ -66,6 +66,10 @@
             </intent-filter>
         </service>
         <service
+            android:name=".ConvertService"
+            android:exported="false"
+            android:foregroundServiceType="dataSync" />
+        <service
             android:name=".TransferService"
             android:exported="false"
             android:foregroundServiceType="dataSync" />

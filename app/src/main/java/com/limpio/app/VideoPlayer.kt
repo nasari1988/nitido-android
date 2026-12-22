@@ -529,7 +529,10 @@ fun VideoPlayerScreen(req: VideoRequest, onClose: () -> Unit) {
                 onDismissRequest = { audioNote = null },
                 title = { Text("Sin sonido") },
                 text = { Text(n) },
-                confirmButton = { TextButton(onClick = { audioNote = null }) { Text("Entendido") } }
+                confirmButton = { TextButton(onClick = { audioNote = null }) { Text("Entendido") } },
+                dismissButton = {
+                    TextButton(onClick = { audioNote = null; val p = path; onClose(); ConvertJob.open(ctx, p) }) { Text("Convertir") }
+                }
             )
         }
         countdown?.let { c ->
