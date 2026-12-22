@@ -37,6 +37,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
@@ -106,6 +107,7 @@ import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
 
@@ -195,6 +197,14 @@ fun VideoPlayerScreen(req: VideoRequest, onClose: () -> Unit) {
     var playing by remember { mutableStateOf(true) }
     var position by remember { mutableLongStateOf(0L) }
     var duration by remember { mutableLongStateOf(0L) }
+    // Videos sin índice (MP4 por fragmentos): duración leída aparte y opción de repararlos.
+    var seekable by remember { mutableStateOf(true) }
+    var knownDur by remember { mutableLongStateOf(0L) }
+    var repairing by remember { mutableStateOf<Float?>(null) }
+    var askRepair by remember { mutableStateOf(false) }
+    var repairDismissed by remember { mutableStateOf<String?>(null) }
+    var repairError by remember { mutableStateOf<String?>(null) }
+    val scope = androidx.compose.runtime.rememberCoroutineScope()
     var seeking by remember { mutableStateOf<Float?>(null) }
     var controls by remember { mutableStateOf(true) }
     var locked by remember { mutableStateOf(false) }
@@ -348,7 +358,8 @@ fun VideoPlayerScreen(req: VideoRequest, onClose: () -> Unit) {
         var lastSave = 0L
         while (true) {
             position = player.currentPosition
-            duration = player.duration.coerceAtLeast(0)
+            duration = if (player.duration > 0) player.duration else knownDur
+            seekable = player.playbackState != Player.STATE_READY || player.isCurrentMediaItemSeekable
             val now = System.currentTimeMillis()
             if (now - lastSave > 5000) { saveNow(); lastSave = now }
             if (hint != null && now - hintAt > 900) hint = null
@@ -374,6 +385,31 @@ fun VideoPlayerScreen(req: VideoRequest, onClose: () -> Unit) {
                 player.seekTo(pos)
                 player.play()
             }
+        }
+    }
+    LaunchedEffect(path) {
+        knownDur = 0L
+        knownDur = withContext(Dispatchers.IO) { VideoRepair.durationMs(path) }
+    }
+    fun startRepair() {
+        val target = path
+        val idx = index
+        val pos = player.currentPosition
+        repairing = 0f
+        scope.launch {
+            val err = withContext(Dispatchers.IO) {
+                VideoRepair.repairInPlace(target) { p -> scope.launch { repairing = p } }
+            }
+            repairing = null
+            if (err != null) { repairError = err; return@launch }
+            // Recargar el mismo video, ya con índice, en el mismo punto.
+            if (list.getOrNull(idx) == target && idx < player.mediaItemCount) {
+                val item = withContext(Dispatchers.IO) { videoItem(target) }
+                player.replaceMediaItem(idx, item)
+                player.seekTo(idx, pos)
+                player.play()
+            }
+            flash("Video reparado: ya puedes adelantar")
         }
     }
     LaunchedEffect(countdown) {
@@ -457,6 +493,53 @@ fun VideoPlayerScreen(req: VideoRequest, onClose: () -> Unit) {
                     .background(Color(0x99000000)).padding(horizontal = 18.dp, vertical = 10.dp)
             )
         }
+
+        // Aviso de video sin índice.
+        if (!seekable && !inPip && !locked && repairing == null && repairDismissed != path && VideoRepair.canTry(path)) {
+            Row(
+                Modifier.align(Alignment.TopCenter).safeDrawingPadding().padding(top = 64.dp, start = 16.dp, end = 16.dp)
+                    .widthIn(max = 460.dp).clip(RoundedCornerShape(16.dp)).background(Color(0xE61C1C1E)).padding(start = 14.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text("Este video no permite adelantar (le falta su índice)", color = Color.White,
+                    style = MaterialTheme.typography.bodySmall, modifier = Modifier.weight(1f))
+                TextButton(onClick = { askRepair = true }) { Text("Reparar", color = Color(0xFF8CF0C8), fontWeight = FontWeight.Bold) }
+                IconButton(onClick = { repairDismissed = path }) { Icon(Icons.Filled.Close, "Ocultar", tint = Color(0xAAFFFFFF)) }
+            }
+        }
+        repairing?.let { p ->
+            Column(
+                Modifier.align(Alignment.Center).clip(RoundedCornerShape(20.dp)).background(Color(0xE61C1C1E)).padding(20.dp),
+                horizontalAlignment = Alignment.CenterHorizontally
+            ) {
+                Text("Reparando video… ${(p * 100).toInt()} %", color = Color.White, fontWeight = FontWeight.SemiBold)
+                Spacer(Modifier.height(10.dp))
+                androidx.compose.material3.LinearProgressIndicator(progress = { p }, modifier = Modifier.width(220.dp))
+                Spacer(Modifier.height(6.dp))
+                Text("Sigue viéndolo mientras tanto", color = Color(0xAAFFFFFF), style = MaterialTheme.typography.labelSmall)
+            }
+        }
+        repairError?.let { e ->
+            androidx.compose.material3.AlertDialog(
+                onDismissRequest = { repairError = null },
+                title = { Text("No se pudo reparar") },
+                text = { Text(e) },
+                confirmButton = { TextButton(onClick = { repairError = null }) { Text("Entendido") } }
+            )
+        }
+        if (askRepair) androidx.compose.material3.AlertDialog(
+            onDismissRequest = { askRepair = false },
+            title = { Text("¿Reparar este video?") },
+            text = {
+                Text(
+                    "Se reacomoda el archivo para crearle su índice, sin volver a codificarlo: misma calidad. " +
+                        "Tarda alrededor de un minuto por GB y necesita espacio libre igual a su tamaño mientras trabaja. " +
+                        "El original se reemplaza solo si la copia queda bien."
+                )
+            },
+            confirmButton = { TextButton(onClick = { askRepair = false; startRepair() }) { Text("Reparar") } },
+            dismissButton = { TextButton(onClick = { askRepair = false }) { Text("Ahora no") } }
+        )
 
         countdown?.let { c ->
             val n = nextIndex?.let { list.getOrNull(it) }
@@ -662,7 +745,11 @@ fun VideoPlayerScreen(req: VideoRequest, onClose: () -> Unit) {
                         Slider(
                             value = seeking ?: (position.toFloat() / dur).coerceIn(0f, 1f),
                             onValueChange = { seeking = it; controls = true },
-                            onValueChangeFinished = { seeking?.let { player.seekTo((it * dur).toLong()) }; seeking = null },
+                            onValueChangeFinished = {
+                                if (!seekable) { flash("Este video no permite adelantar: toca Reparar arriba"); askRepair = VideoRepair.canTry(path) }
+                                else seeking?.let { player.seekTo((it * dur).toLong()) }
+                                seeking = null
+                            },
                             colors = SliderDefaults.colors(thumbColor = Color.White, activeTrackColor = Color(0xFF8CF0C8), inactiveTrackColor = Color(0x55FFFFFF)),
                             modifier = Modifier.weight(1f).padding(horizontal = 10.dp)
                         )

@@ -92,7 +92,7 @@ class SelfTestViewModel(app: Application) : AndroidViewModel(app) {
 
     private val ctx: Context get() = getApplication()
     private val sandbox = File(Protection.rootPath, "Download/ArchivosAutoprueba")
-    val total = 36
+    val total = 37
 
     fun run() {
         if (running) return
@@ -463,6 +463,25 @@ class SelfTestViewModel(app: Application) : AndroidViewModel(app) {
                     controller?.release(); session?.release(); p.release()
                 }
             }
+        }
+
+        test("Reparar video sin índice") {
+            // Se reacomoda el video más chico del teléfono a una copia temporal (el original no se toca).
+            val v = MediaQueries.category(ctx, BrowseCategory.VIDEOS)
+                .filter { VideoRepair.canTry(it.path) && it.size in 1..(150L shl 20) }.minByOrNull { it.size }
+                ?: return@test TestStatus.SKIP to "No hay videos MP4 de menos de 150 MB para probar"
+            val out = File(ctx.cacheDir, "reparado_prueba.mp4").apply { delete() }
+            val t0 = System.currentTimeMillis()
+            val err = withContext(Dispatchers.IO) { VideoRepair.remux(v.path, out) }
+            val ms = System.currentTimeMillis() - t0
+            val d0 = VideoRepair.durationMs(v.path); val d1 = VideoRepair.durationMs(out.absolutePath)
+            val size = out.length()
+            out.delete()
+            check(
+                err == null && d1 > 0 && kotlin.math.abs(d1 - d0) <= maxOf(2000L, d0 / 50),
+                "Copia sin recodificar de \"${v.name}\" (${v.size shr 20} MB → ${size shr 20} MB, ${d1 / 1000} s) en $ms ms",
+                err ?: "La duración no coincide: ${d0 / 1000} s vs ${d1 / 1000} s"
+            )
         }
 
         test("Recordar posición de video") {
