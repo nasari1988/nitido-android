@@ -118,6 +118,7 @@ object ConvertMath {
 }
 
 object VideoConvert {
+    const val FRAMES_LOST = "Faltan cuadros de video"
 
     // ---------------------------------------------------------------- lectura
 
@@ -466,7 +467,7 @@ object VideoConvert {
             val original = if (src.fragmented) src.videoSamples
             else countSamples(src.path, src.durationMs) { onProgress(0.5f + it * 0.5f) }
             if (abs(frames - original) > original / 100 + 2) {
-                return "Faltan cuadros de video ($frames de $original)."
+                return "$FRAMES_LOST ($frames de $original)."
             }
         }
 

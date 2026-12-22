@@ -137,6 +137,9 @@ object ConvertBackup {
     }
 }
 
+/** [lossless]: el codificador perdía cuadros y se arregló sin recomprimir la imagen. */
+data class ConvertOutcome(val path: String, val backup: BackupEntry?, val lossless: Boolean)
+
 /** El trabajo de convertir un video (lo usan la conversión individual y el lote). */
 object ConvertCore {
     fun countExtra(path: String): String? {
@@ -161,7 +164,7 @@ object ConvertCore {
     suspend fun process(
         ctx: Context, src: String, p: VideoProbe, mode: ConvertMode, replace: Boolean, extraTracks: String?,
         onStep: (ConvertStep) -> Unit, onProgress: (Float) -> Unit
-    ): Pair<String, BackupEntry?> {
+    ): ConvertOutcome {
         val srcFile = File(src)
         val dir = srcFile.parentFile ?: throw java.io.IOException("Carpeta no válida")
         val tmp = File(dir, ".convirtiendo_" + srcFile.nameWithoutExtension + ".mp4")
@@ -173,13 +176,29 @@ object ConvertCore {
             VideoConvert.convert(ctx, src, tmp, mode) { f -> onProgress(f) }
             onStep(ConvertStep.VERIFY); onProgress(0f)
             val main = kotlinx.coroutines.CoroutineScope(Dispatchers.Main)
-            val err = withContext(Dispatchers.IO) { VideoConvert.verify(ctx, p, tmp) { f -> main.launch { onProgress(f) } } }
+            suspend fun verify() = withContext(Dispatchers.IO) { VideoConvert.verify(ctx, p, tmp) { f -> main.launch { onProgress(f) } } }
+            var err = verify()
+            // Algunos codificadores de teléfono se saltan cuadros. Si el video tenía algo que arreglar, se arregla
+            // copiando la imagen tal cual: no pesa menos, pero queda completo. La verificación es la misma.
+            val lossless = mode != ConvertMode.FIX && err?.startsWith(VideoConvert.FRAMES_LOST) == true && BatchRules.problems(p).isNotEmpty()
+            if (lossless) {
+                tmp.delete()
+                if (dir.usableSpace < p.sizeBytes + (100L shl 20)) throw java.io.IOException("No hay espacio libre suficiente")
+                onStep(ConvertStep.CONVERT); onProgress(0f)
+                if (p.fragmented && (p.audioMime == null || p.audioMime == "audio/mp4a-latm")) withContext(Dispatchers.IO) {
+                    try {
+                        FragMp4.defragment(srcFile, tmp, { f -> main.launch { onProgress(f) } }, { !isActive })
+                    } catch (e: InterruptedException) { throw kotlinx.coroutines.CancellationException("Cancelado") }
+                } else VideoConvert.convert(ctx, src, tmp, ConvertMode.FIX) { f -> onProgress(f) }
+                onStep(ConvertStep.VERIFY); onProgress(0f)
+                err = verify()
+            }
             if (err != null) throw java.io.IOException(err)
             onStep(ConvertStep.SAVE); onProgress(1f)
             // Guardar no se interrumpe: cancelar aquí dejaría el reemplazo hecho y diría "no se tocó".
             val r = withContext(Dispatchers.IO + kotlinx.coroutines.NonCancellable) { save(ctx, srcFile, tmp, replace, extraTracks) }
             FileOps.rescan(ctx, listOfNotNull(r.first, src))
-            return r
+            return ConvertOutcome(r.first, r.second, lossless)
         } catch (e: Throwable) {
             tmp.delete()
             throw e
@@ -281,7 +300,7 @@ object ConvertJob {
         runCatching { androidx.core.content.ContextCompat.startForegroundService(app, Intent(app, ConvertService::class.java)) }
         job = scope.launch {
             try {
-                val (out, entry) = ConvertCore.process(app, src, p, mode, replace, extraTracks, { s -> step = s }, { f -> progress = f })
+                val (out, entry, lossless) = ConvertCore.process(app, src, p, mode, replace, extraTracks, { s -> step = s }, { f -> progress = f })
                 finalPath = out; backupEntry = entry
                 FileOps.rescan(app, listOfNotNull(out, src))
                 val newSize = File(out).length()
@@ -290,6 +309,7 @@ object ConvertJob {
                     append("${formatSizeRaw(newSize)} (antes ${formatSizeRaw(p.sizeBytes)})")
                     if (newSize < p.sizeBytes) append(" · ahorraste ${formatSizeRaw(p.sizeBytes - newSize)}")
                     append("\n\n")
+                    if (lossless) append("El codificador del teléfono perdía cuadros, así que se arregló sin recomprimir la imagen. ")
                     append(
                         if (entry != null) "Verificado y reemplazado. El original está en Respaldo de conversiones 7 días; luego se borra solo."
                         else "Copia verificada. Tu original no se tocó."

@@ -14,8 +14,8 @@ android {
         applicationId = "com.limpio.app"
         minSdk = 26
         targetSdk = 35
-        versionCode = 31
-        versionName = "11.2"
+        versionCode = 32
+        versionName = "11.3"
     }
 
     // En GitHub Actions se usa una llave fija (guardada en la caché privada del repo),

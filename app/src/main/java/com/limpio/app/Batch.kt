@@ -215,11 +215,11 @@ object BatchJob {
                     item.state = BatchState.RUNNING
                     try {
                         val mode = if (item.action == BatchAction.CONVERT) ConvertMode.HEVC else ConvertMode.FIX
-                        val (out, entry) = ConvertCore.process(app, item.path, p, mode, replace, item.extra,
+                        val (out, entry, lossless) = ConvertCore.process(app, item.path, p, mode, replace, item.extra,
                             { s -> item.step = s }, { f -> item.progress = f })
                         item.newSize = File(out).length()
                         item.state = BatchState.DONE
-                        item.message = (if (mode == ConvertMode.FIX) "Arreglado, misma calidad" else
+                        item.message = (if (lossless) "Arreglado sin recomprimir (el codificador perdía cuadros)" else if (mode == ConvertMode.FIX) "Arreglado, misma calidad" else
                             "${formatSizeShort(p.sizeBytes)} → ${formatSizeShort(item.newSize)}") +
                             (if (entry == null && replace) " · copia aparte" + (item.extra?.let { " ($it)" } ?: "") else "")
                     } catch (e: kotlinx.coroutines.CancellationException) {
