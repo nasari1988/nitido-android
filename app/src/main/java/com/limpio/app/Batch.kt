@@ -219,12 +219,14 @@ object BatchJob {
                             { s -> item.step = s }, { f -> item.progress = f })
                         item.newSize = File(out).length()
                         item.state = BatchState.DONE
-                        item.message = (if (lossless) "Arreglado sin recomprimir (el codificador perdía cuadros)" else if (mode == ConvertMode.FIX) "Arreglado, misma calidad" else
+                        item.message = (if (lossless) "Arreglado sin recomprimir (el codificador no pudo con él)" else if (mode == ConvertMode.FIX) "Arreglado, misma calidad" else
                             "${formatSizeShort(p.sizeBytes)} → ${formatSizeShort(item.newSize)}") +
                             (if (entry == null && replace) " · copia aparte" + (item.extra?.let { " ($it)" } ?: "") else "")
                     } catch (e: kotlinx.coroutines.CancellationException) {
                         item.state = BatchState.WAIT; item.message = "Detenido (copia borrada)"
                         throw e
+                    } catch (e: LeftAsIsException) {
+                        item.state = BatchState.SKIPPED; item.message = e.message.orEmpty()
                     } catch (e: Throwable) {
                         item.state = BatchState.FAILED
                         item.message = (e.message ?: "Falló").trimEnd('.') + ". Original intacto"
@@ -431,7 +433,7 @@ private fun KV(k: String, v: String) {
 private fun Queue() {
     val ctx = LocalContext.current
     val sel = BatchJob.selected()
-    val finished = sel.count { it.state == BatchState.DONE || it.state == BatchState.FAILED }
+    val finished = sel.count { it.state == BatchState.DONE || it.state == BatchState.FAILED || it.state == BatchState.SKIPPED }
     LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
         item {
             Column(Modifier.fillMaxWidth().glass(RoundedCornerShape(18.dp)).padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -480,7 +482,7 @@ private fun QueueRow(it: BatchItem) {
         BatchState.RUNNING -> "${it.step.label} · ${(it.progress * 100).toInt()} %" to MaterialTheme.colorScheme.primary
         BatchState.DONE -> "Listo · ${it.message} ✓" to BGreen
         BatchState.FAILED -> "Falló: ${it.message}" to BRed
-        BatchState.SKIPPED -> "Omitido" to MaterialTheme.colorScheme.onSurfaceVariant
+        BatchState.SKIPPED -> "Se dejó igual: ${it.message}" to MaterialTheme.colorScheme.onSurfaceVariant
     }
     Row(Modifier.fillMaxWidth().glass(RoundedCornerShape(14.dp)).padding(8.dp), verticalAlignment = Alignment.CenterVertically) {
         FileThumb(it.path, false, modifier = Modifier.size(width = 56.dp, height = 40.dp).clip(RoundedCornerShape(9.dp)))
@@ -516,6 +518,14 @@ private fun Summary(onBackups: () -> Unit) {
                 Text("Fallaron", fontWeight = FontWeight.SemiBold)
                 failedItems.forEach { f -> Text("${File(f.path).name} · ${f.message}", style = MaterialTheme.typography.bodySmall) }
                 TextButton(onClick = { BatchJob.start(ctx, retryFailed = true) }) { Text("Reintentar los que fallaron") }
+            }
+        }
+        val same = BatchJob.items.filter { it.state == BatchState.SKIPPED }
+        if (same.isNotEmpty()) item {
+            Column(Modifier.fillMaxWidth().glass(RoundedCornerShape(18.dp)).padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text("Se dejaron igual (${same.size})", fontWeight = FontWeight.SemiBold)
+                Text("No tenían nada que arreglar; solo se iban a reducir y tu teléfono no pudo hacerlo completo.", style = MaterialTheme.typography.bodySmall)
+                same.forEach { f -> Text("${File(f.path).name} · ${f.message}", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant) }
             }
         }
         if (BatchJob.beside() > 0) item {

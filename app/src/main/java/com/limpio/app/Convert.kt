@@ -137,7 +137,10 @@ object ConvertBackup {
     }
 }
 
-/** [lossless]: el codificador perdía cuadros y se arregló sin recomprimir la imagen. */
+/** El video no tenía nada que arreglar y el codificador no pudo reducirlo completo: se deja igual. */
+class LeftAsIsException(message: String) : java.io.IOException(message)
+
+/** [lossless]: el codificador no pudo con él y se arregló sin recomprimir la imagen. */
 data class ConvertOutcome(val path: String, val backup: BackupEntry?, val lossless: Boolean)
 
 /** El trabajo de convertir un video (lo usan la conversión individual y el lote). */
@@ -171,27 +174,36 @@ object ConvertCore {
         try {
             if (dir.usableSpace < ConvertMath.estimateBytes(p, mode) + (100L shl 20))
                 throw java.io.IOException("No hay espacio libre suficiente")
-            tmp.delete()
-            onStep(ConvertStep.CONVERT); onProgress(0f)
-            VideoConvert.convert(ctx, src, tmp, mode) { f -> onProgress(f) }
-            onStep(ConvertStep.VERIFY); onProgress(0f)
             val main = kotlinx.coroutines.CoroutineScope(Dispatchers.Main)
-            suspend fun verify() = withContext(Dispatchers.IO) { VideoConvert.verify(ctx, p, tmp) { f -> main.launch { onProgress(f) } } }
-            var err = verify()
-            // Algunos codificadores de teléfono se saltan cuadros. Si el video tenía algo que arreglar, se arregla
-            // copiando la imagen tal cual: no pesa menos, pero queda completo. La verificación es la misma.
-            val lossless = mode != ConvertMode.FIX && err?.startsWith(VideoConvert.FRAMES_LOST) == true && BatchRules.problems(p).isNotEmpty()
-            if (lossless) {
+            /** Un intento completo: null si la copia pasó la verificación; si no, el motivo. */
+            suspend fun attempt(make: suspend () -> Unit): String? {
                 tmp.delete()
-                if (dir.usableSpace < p.sizeBytes + (100L shl 20)) throw java.io.IOException("No hay espacio libre suficiente")
                 onStep(ConvertStep.CONVERT); onProgress(0f)
-                if (p.fragmented && (p.audioMime == null || p.audioMime == "audio/mp4a-latm")) withContext(Dispatchers.IO) {
-                    try {
-                        FragMp4.defragment(srcFile, tmp, { f -> main.launch { onProgress(f) } }, { !isActive })
-                    } catch (e: InterruptedException) { throw kotlinx.coroutines.CancellationException("Cancelado") }
-                } else VideoConvert.convert(ctx, src, tmp, ConvertMode.FIX) { f -> onProgress(f) }
+                try { make() } catch (e: EncoderException) { return e.message }
                 onStep(ConvertStep.VERIFY); onProgress(0f)
-                err = verify()
+                return withContext(Dispatchers.IO) { VideoConvert.verify(ctx, p, tmp) { f -> main.launch { onProgress(f) } } }
+            }
+
+            val fix = mode == ConvertMode.FIX
+            var err = attempt { VideoConvert.convert(ctx, src, tmp, mode) { f -> onProgress(f) } }
+            if (err != null && !fix && p.videoMime != null)
+                err = attempt { VideoConvert.convert(ctx, src, tmp, mode, careful = true) { f -> onProgress(f) } }
+            // Último recurso: copiar la imagen tal cual. No pesa menos, pero queda completo y con la misma verificación.
+            var lossless = false
+            if (err != null) {
+                val copyable = p.fragmented && (p.audioMime == null || p.audioMime == "audio/mp4a-latm")
+                if (!fix && BatchRules.problems(p).isEmpty()) throw LeftAsIsException(err.trimEnd('.') + ", aun en modo cuidadoso")
+                if (!fix || copyable) {
+                    if (dir.usableSpace < p.sizeBytes + (100L shl 20)) throw java.io.IOException("No hay espacio libre suficiente")
+                    err = attempt {
+                        if (copyable) withContext(Dispatchers.IO) {
+                            try {
+                                FragMp4.defragment(srcFile, tmp, { f -> main.launch { onProgress(f) } }, { !isActive })
+                            } catch (e: InterruptedException) { throw kotlinx.coroutines.CancellationException("Cancelado") }
+                        } else VideoConvert.convert(ctx, src, tmp, ConvertMode.FIX) { f -> onProgress(f) }
+                    }
+                    lossless = !fix
+                }
             }
             if (err != null) throw java.io.IOException(err)
             onStep(ConvertStep.SAVE); onProgress(1f)
@@ -309,7 +321,7 @@ object ConvertJob {
                     append("${formatSizeRaw(newSize)} (antes ${formatSizeRaw(p.sizeBytes)})")
                     if (newSize < p.sizeBytes) append(" · ahorraste ${formatSizeRaw(p.sizeBytes - newSize)}")
                     append("\n\n")
-                    if (lossless) append("El codificador del teléfono perdía cuadros, así que se arregló sin recomprimir la imagen. ")
+                    if (lossless) append("El codificador del teléfono no pudo con este video, así que se arregló sin recomprimir la imagen. ")
                     append(
                         if (entry != null) "Verificado y reemplazado. El original está en Respaldo de conversiones 7 días; luego se borra solo."
                         else "Copia verificada. Tu original no se tocó."
@@ -413,7 +425,7 @@ class ConvertService : Service() {
         val batch = BatchJob.running
         val sel = if (batch) BatchJob.selected() else emptyList()
         val cur = sel.firstOrNull { it.state == BatchState.RUNNING }
-        val fin = sel.count { it.state == BatchState.DONE || it.state == BatchState.FAILED }
+        val fin = sel.count { it.state == BatchState.DONE || it.state == BatchState.FAILED || it.state == BatchState.SKIPPED }
         val pct = if (batch) (((fin + (cur?.progress ?: 0f)) / sel.size.coerceAtLeast(1)) * 100).toInt() else if (TidyJob.running) TidyJob.done * 100 / TidyJob.total.coerceAtLeast(1) else (ConvertJob.progress * 100).toInt()
         val n: Notification = NotificationCompat.Builder(this, CHANNEL)
             .setSmallIcon(android.R.drawable.stat_sys_download)

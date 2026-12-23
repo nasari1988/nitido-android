@@ -117,8 +117,10 @@ object ConvertMath {
     }
 }
 
+/** El codificador del teléfono no pudo (no es falta de espacio ni archivo ilegible): vale la pena otro intento. */
+class EncoderException(message: String, cause: Throwable) : IOException(message, cause)
+
 object VideoConvert {
-    const val FRAMES_LOST = "Faltan cuadros de video"
 
     // ---------------------------------------------------------------- lectura
 
@@ -257,7 +259,7 @@ object VideoConvert {
     // ---------------------------------------------------------------- conversión
 
     @OptIn(markerClass = [UnstableApi::class])
-    suspend fun convert(ctx: Context, src: String, dst: File, mode: ConvertMode, onProgress: (Float) -> Unit) {
+    suspend fun convert(ctx: Context, src: String, dst: File, mode: ConvertMode, careful: Boolean = false, onProgress: (Float) -> Unit) {
         // Antes de cualquier borrado: el destino jamás puede ser el original.
         if (File(src).canonicalFile == dst.canonicalFile) {
             throw IOException("El destino no puede ser el mismo archivo original.")
@@ -268,7 +270,7 @@ object VideoConvert {
             if (mode == ConvertMode.HEVC && source.videoMime != null && !hasHevcEncoder()) {
                 throw IOException("Este teléfono no tiene codificador HEVC; prueba H.264")
             }
-            withContext(Dispatchers.Main) { export(ctx.applicationContext, source, dst, mode, onProgress) }
+            withContext(Dispatchers.Main) { export(ctx.applicationContext, source, dst, mode, careful, onProgress) }
             done = true
         } catch (e: CancellationException) {
             throw e
@@ -285,12 +287,18 @@ object VideoConvert {
 
     @OptIn(markerClass = [UnstableApi::class])
     private fun exportError(e: ExportException) =
-        IOException("No se pudo convertir el video (${e.errorCodeName}).", e)
+        EncoderException("No se pudo convertir el video (${e.errorCodeName}).", e)
 
-    /** Se llama en el hilo principal: Transformer exige crearlo y consultarlo en el mismo hilo. */
+    /**
+     * Se llama en el hilo principal: Transformer exige crearlo y consultarlo en el mismo hilo.
+     *
+     * [careful]: más lento, para videos en que el codificador pierde cuadros o se traba. Le entrega pocos
+     * cuadros a la vez, no le pide velocidad máxima y separa audio y video para que uno no detenga al otro
+     * (https://github.com/androidx/media/issues/3357).
+     */
     @OptIn(markerClass = [UnstableApi::class])
     private suspend fun export(
-        ctx: Context, source: VideoProbe, dst: File, mode: ConvertMode, onProgress: (Float) -> Unit
+        ctx: Context, source: VideoProbe, dst: File, mode: ConvertMode, careful: Boolean, onProgress: (Float) -> Unit
     ) {
         val fix = mode == ConvertMode.FIX
         // En «Solo arreglar» el AAC pasa sin recodificar: pedir ajustes o filtros lo obligaría.
@@ -311,6 +319,7 @@ object VideoConvert {
                             mode, source.width, source.height, source.fps, source.videoBitrate
                         )
                     )
+                    .apply { if (careful) setEncoderPerformanceParameters(VideoEncoderSettings.RATE_UNSET, VideoEncoderSettings.RATE_UNSET) }
                     .build()
             )
         }
@@ -319,8 +328,9 @@ object VideoConvert {
             .setAssetLoaderFactory(DefaultAssetLoaderFactory(ctx, AudioFallbackDecoderFactory(ctx), Clock.DEFAULT))
             .setEncoderFactory(encoders.build())
             .setAudioMimeType(MimeTypes.AUDIO_AAC)
-            // Más paciencia antes de rendirse con ERROR_CODE_MUXING_TIMEOUT.
-            .setMaxDelayBetweenMuxerSamplesMs(60_000)
+            // Sin avance en este tiempo: ERROR_CODE_MUXING_TIMEOUT y se pasa al siguiente intento.
+            .setMaxDelayBetweenMuxerSamplesMs(30_000)
+        if (careful) builder.experimentalSetMaxFramesInEncoder(4)
         if (!fix) {
             builder.setVideoMimeType(if (mode == ConvertMode.HEVC) MimeTypes.VIDEO_H265 else MimeTypes.VIDEO_H264)
         }
@@ -339,9 +349,13 @@ object VideoConvert {
             }
         })
 
-        val item = EditedMediaItem.Builder(MediaItem.fromUri(Uri.fromFile(File(source.path))))
-        if (encodeAudio) item.setEffects(Effects(listOf<AudioProcessor>(stereoDownmix()), emptyList()))
-        val composition = Composition.Builder(EditedMediaItemSequence.Builder(item.build()).build())
+        fun item() = EditedMediaItem.Builder(MediaItem.fromUri(Uri.fromFile(File(source.path)))).apply {
+            if (encodeAudio) setEffects(Effects(listOf<AudioProcessor>(stereoDownmix()), emptyList()))
+        }
+        val composition = if (careful && source.videoMime != null && source.audioMime != null) Composition.Builder(
+            EditedMediaItemSequence.Builder(item().setRemoveAudio(true).build()).build(),
+            EditedMediaItemSequence.Builder(item().setRemoveVideo(true).build()).build()
+        ) else Composition.Builder(EditedMediaItemSequence.Builder(item().build()).build())
         // HDR → SDR de 8 bits (en videos SDR no cambia nada).
         if (!fix) composition.setHdrMode(Composition.HDR_MODE_TONE_MAP_HDR_TO_SDR_USING_OPEN_GL)
 
@@ -468,7 +482,7 @@ object VideoConvert {
             val original = if (src.fragmented) src.videoSamples
             else countSamples(src.path, src.durationMs) { onProgress(0.5f + it * 0.5f) }
             if (abs(frames - original) > if (exact) 0 else original / 100 + 2) {
-                return "$FRAMES_LOST ($frames de $original)."
+                return "Faltan cuadros de video ($frames de $original)."
             }
         }
 
