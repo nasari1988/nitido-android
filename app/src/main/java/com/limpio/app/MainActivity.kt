@@ -276,7 +276,10 @@ fun ArchivosApp(
             onPlay = { Playback.playVideo(listOf(it), 0) },
             onBackups = { tab = 2; tool = "backup" }
         )
-        Playback.video?.let { req -> androidx.compose.runtime.key(req) { VideoPlayerScreen(req, onClose = { Playback.video = null }) } }
+        Playback.video?.let { req -> androidx.compose.runtime.key(req) {
+            if (req.native) NativePlayerScreen(req, onClose = { Playback.video = null })
+            else VideoPlayerScreen(req, onClose = { Playback.video = null })
+        } }
         DetailsDialog(browse)
     }
 }

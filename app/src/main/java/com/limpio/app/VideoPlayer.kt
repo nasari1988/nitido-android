@@ -253,6 +253,16 @@ fun VideoPlayerScreen(req: VideoRequest, onClose: () -> Unit) {
     fun folderVideos(): List<String> = File(path).parentFile?.listFiles().orEmpty()
         .filter { it.isFile && FileTypes.kindOf(it.name) == FileKind.VIDEO }
         .sortedBy { it.name.lowercase() }.map { it.absolutePath }
+    var cannotPlay by remember { mutableStateOf<String?>(null) }
+    /** Pasa este video al reproductor de Android, en el mismo punto. */
+    fun toNative(failed: String?) {
+        saveNow()
+        Playback.video = VideoRequest(list, player.currentMediaItemIndex.coerceIn(list.indices), source, native = true, failed = failed)
+    }
+    fun onFailed() {
+        val cur = list.getOrNull(player.currentMediaItemIndex) ?: return
+        if (req.failed == cur) cannotPlay = cur else toNative(cur)
+    }
     val nextIndex = PlayOrder.next(index, list.size, repeat)
     // Al terminar uno: cierra si no hay más; si hay espera o el automático está apagado, el
     // reproductor se detiene al final y aquí se decide (cuenta atrás o mostrar controles).
@@ -307,6 +317,11 @@ fun VideoPlayerScreen(req: VideoRequest, onClose: () -> Unit) {
             }
             override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
                 if (!playWhenReady && reason == Player.PLAY_WHEN_READY_CHANGE_REASON_END_OF_MEDIA_ITEM) onItemEnd.value()
+            }
+            override fun onPlayerError(error: androidx.media3.common.PlaybackException) = onFailed()
+            override fun onTracksChanged(tracks: androidx.media3.common.Tracks) {
+                // Trae imagen, pero este reproductor no sabe decodificarla: sonaría con la pantalla negra.
+                if (tracks.containsType(C.TRACK_TYPE_VIDEO) && !tracks.isTypeSupported(C.TRACK_TYPE_VIDEO, true)) onFailed()
             }
             override fun onRenderedFirstFrame() { frameShownAt = System.currentTimeMillis() }
             override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
@@ -442,6 +457,7 @@ fun VideoPlayerScreen(req: VideoRequest, onClose: () -> Unit) {
     }
     var volume by remember { mutableFloatStateOf(audio.getStreamVolume(AudioManager.STREAM_MUSIC) / maxVol.toFloat()) }
 
+    cannotPlay?.let { CannotPlayDialog(it, onClose) }
     Box(Modifier.fillMaxSize().background(Color.Black)) {
         AndroidView(
             factory = { c ->
@@ -664,6 +680,11 @@ fun VideoPlayerScreen(req: VideoRequest, onClose: () -> Unit) {
                                 )
                             }
                             DropdownMenuItem(
+                                text = { Text("Usar el reproductor de Android") },
+                                leadingIcon = { Icon(Icons.Filled.PlayArrow, null) },
+                                onClick = { sourceMenu = false; PlayPrefs.videoNative = true; PlayPrefs.save(); toNative(null) }
+                            )
+                            DropdownMenuItem(
                                 text = { Text("Agregar este video a una lista…") },
                                 leadingIcon = { Icon(Icons.AutoMirrored.Filled.PlaylistAdd, null) },
                                 onClick = { sourceMenu = false; addToList = listOf(path) }
@@ -785,7 +806,7 @@ fun VideoPlayerScreen(req: VideoRequest, onClose: () -> Unit) {
 }
 
 @Composable
-private fun RoundBtn(icon: androidx.compose.ui.graphics.vector.ImageVector, label: String, size: Int, onClick: () -> Unit) {
+internal fun RoundBtn(icon: androidx.compose.ui.graphics.vector.ImageVector, label: String, size: Int, onClick: () -> Unit) {
     IconButton(
         onClick = onClick,
         modifier = Modifier.size(size.dp).clip(CircleShape).background(Color(0x66000000))

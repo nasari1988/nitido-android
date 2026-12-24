@@ -94,6 +94,8 @@ object PlayPrefs {
     var videoAutoplay by mutableStateOf(true)
     /** Segundos de espera entre videos (0 = sin espera). */
     var videoWait by mutableStateOf(0)
+    /** true = reproductor de Android (el del teléfono) dentro de la app; false = el de Archivos. */
+    var videoNative by mutableStateOf(true)
     var musicAutoNext by mutableStateOf(true)
     private var ctx: Context? = null
 
@@ -102,12 +104,14 @@ object PlayPrefs {
         val p = c.getSharedPreferences("reproduccion", Context.MODE_PRIVATE)
         videoAutoplay = p.getBoolean("videoAutoplay", true)
         videoWait = p.getInt("videoWait", 0)
+        videoNative = p.getBoolean("videoNative", true)
         musicAutoNext = p.getBoolean("musicAutoNext", true)
     }
 
     fun save() {
         ctx?.getSharedPreferences("reproduccion", Context.MODE_PRIVATE)?.edit()
-            ?.putBoolean("videoAutoplay", videoAutoplay)?.putBoolean("musicAutoNext", musicAutoNext)?.putInt("videoWait", videoWait)?.apply()
+            ?.putBoolean("videoAutoplay", videoAutoplay)?.putBoolean("musicAutoNext", musicAutoNext)?.putInt("videoWait", videoWait)
+            ?.putBoolean("videoNative", videoNative)?.apply()
     }
 }
 
@@ -313,7 +317,12 @@ object Music {
 }
 
 /** Petición de abrir el reproductor de video (lista de archivos y cuál empezar). */
-data class VideoRequest(val paths: List<String>, val index: Int, val source: String = "")
+data class VideoRequest(
+    val paths: List<String>, val index: Int, val source: String = "",
+    val native: Boolean = PlayPrefs.videoNative,
+    /** Video que el otro reproductor no pudo abrir: si este tampoco puede, se avisa en vez de alternar sin fin. */
+    val failed: String? = null
+)
 
 object Playback {
     var video by mutableStateOf<VideoRequest?>(null)
